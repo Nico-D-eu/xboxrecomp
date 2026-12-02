@@ -30,7 +30,8 @@
  * lifted code cannot be stopped mid-flight. atexit handlers still run.
  *
  * Knobs: RECOMP_PRESENT_VSYNC=0 presents without waiting for the display;
- * RECOMP_WINDOW_SCALE=<n> sizes the window (default 2).
+ * RECOMP_WINDOW_SCALE=<n> sizes the window (default 2);
+ * RECOMP_FULLSCREEN=1 starts in borderless desktop fullscreen.
  */
 #if !defined(_WIN32)
 
@@ -47,10 +48,9 @@
 
 #include "video_player.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
+#include "xinput_xbox.h"
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
-extern void xbox_InputSetMainPump(int on);   /* src/input/xinput_device.c */
-extern int  xbox_InputAnyOpen(void);
 
 #define FB_W 640u
 #define FB_H 480u
@@ -393,13 +393,19 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 SDL_GetError());
         return guest_main();
     }
+    /* Honor the same fullscreen environment setting as the Windows presenter. */
+    Uint32 window_flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (env_on("RECOMP_FULLSCREEN"))
+        window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+
     one_window = xbox_GlOneWindow();
-    if (one_window)
+    if (one_window) {
         xbox_GlWindowAttributes();          /* the window's surface fits the context */
+        window_flags |= SDL_WINDOW_OPENGL;
+    }
     win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                            (int)FB_W * scale, (int)FB_H * scale,
-                           SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI
-                           | (one_window ? SDL_WINDOW_OPENGL : 0));
+                           window_flags);
     ren = win && !one_window ? SDL_CreateRenderer(win, -1,
                                                   vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
                              : NULL;

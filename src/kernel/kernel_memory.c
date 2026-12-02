@@ -236,7 +236,8 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress)
     /*
      * The contiguous arena is the virtual window onto physical RAM, so an
      * address inside it is its physical offset plus XBOX_CONTIG_BASE. Anything
-     * outside passes through unchanged.
+     * outside passes through unchanged, except ordinary memory when the
+     * numbers are split (xbox_PhysSplit, below).
      *
      * The only implementation. bridge_MmGetPhysicalAddress calls this rather
      * than repeating the arithmetic: the two used to disagree, with the bridge

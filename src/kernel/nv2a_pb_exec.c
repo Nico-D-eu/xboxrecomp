@@ -3060,6 +3060,10 @@ extern int  nv2a_up_exec_flip_poll(void);
 extern void nv2a_up_set_semaphore_target(uint32_t guest_va);
 extern void nv2a_up_backend_register(const Nv2aBackend *backend);
 extern int  nv2a_up_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
+/* Since v0.17/v0.18 (nv2a_pb_exec_upstream.c carries them under these names). */
+extern void nv2a_up_backend_register_with_present_sync(const Nv2aBackend *backend,
+                                                       void (*present_sync)(void));
+extern int  nv2a_up_exec_constant_word(uint32_t method, uint32_t param);
 
 static volatile int s_upstream = -1;
 
@@ -3083,6 +3087,31 @@ void nv2a_backend_register(const Nv2aBackend *backend)
                         " executor (nv2a_pb_exec_upstream.c) runs the pushbuffer\n");
     }
     nv2a_up_backend_register(backend);
+}
+
+/* A back end that reads its surface back before the flip's snapshot
+ * (nv2a_backend.h, upstream f27e324): the same switch to the upstream
+ * executor, which runs present_sync at the flip. */
+void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
+                                             void (*present_sync)(void))
+{
+    if (backend && s_upstream != 1) {
+        s_upstream = 1;
+        fprintf(stderr, "  [GPU] render back end registered: the v0.16.0"
+                        " executor (nv2a_pb_exec_upstream.c) runs the pushbuffer\n");
+    }
+    nv2a_up_backend_register_with_present_sync(backend, present_sync);
+}
+
+/* SET_TRANSFORM_CONSTANT words' short path (nv2a_pb_scan.c's exec_word,
+ * upstream d084169). Only the upstream executor has one; this executor
+ * declines every word, so its constants keep going through
+ * nv2a_pb_exec_method -> nv2a_vp_method with its diagnostics in front. */
+int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param)
+{
+    if (exec_upstream())
+        return nv2a_up_exec_constant_word(method, param);
+    return 0;
 }
 
 int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)

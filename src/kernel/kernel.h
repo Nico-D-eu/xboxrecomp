@@ -141,6 +141,9 @@ enum {
 #ifndef STATUS_NOT_SUPPORTED
 #define STATUS_NOT_SUPPORTED            ((NTSTATUS)0xC00000BBL)
 #endif
+#ifndef STATUS_TOO_MANY_OPENED_FILES
+#define STATUS_TOO_MANY_OPENED_FILES    ((NTSTATUS)0xC000011FL)
+#endif
 #ifndef STATUS_INTERNAL_ERROR
 #define STATUS_INTERNAL_ERROR           ((NTSTATUS)0xC00000E5L)
 #endif
@@ -737,6 +740,11 @@ NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
     HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FsInformation, ULONG Length, XBOX_FS_INFORMATION_CLASS FsInformationClass);
 
+/* The XBE header's init flags (offset 0x124). Their top two bits are the
+ * utility drive's cluster size, which a cache partition then reports.
+ * xbox_MemoryLayoutInit calls it; without the call it is 16 KB. */
+void xbox_file_set_init_flags(uint32_t init_flags);
+
 /* NtSetInformationFile(FileRenameInformation), with the guest's
  * FILE_RENAME_INFORMATION already unpacked: its FileName is a guest pointer,
  * so only the bridge can read it. NewName->RootDirectory is a host HANDLE or
@@ -1252,6 +1260,7 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
 #define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
 #define XC_VIDEO_FLAGS_PAL_60Hz     0x00400000
+#define XC_VIDEO_FLAGS_60Hz         XC_VIDEO_FLAGS_PAL_60Hz  /* upstream's name */
 
 /* XC_FACTORY_AV_REGION: the video standard in bits 8-15 (XGetVideoStandard
  * reads that byte), refresh flags above. */
@@ -1263,7 +1272,8 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_AV_PACK_SCART            0
 #define XC_AV_PACK_HDTV             1
 
-/* RECOMP_VIDEO_MODES, parsed once (kernel_xbox.c): the XC_VIDEO flags to
+/* RECOMP_VIDEO_MODES (or RECOMP_VIDEO_WIDESCREEN / RECOMP_VIDEO_480P), parsed
+ * once (kernel_xbox.c): the XC_VIDEO flags to
  * report, or -1 when the variable is unset and the old answers stand. */
 LONG xbox_VideoModesFlags(void);
 
@@ -1314,10 +1324,10 @@ uint32_t xbox_VblankCount(void);
 /* cpuid for lifted code (kernel_hal.c): the Xbox's Pentium III. Also declared
  * in templates/runtime/recomp_types.h for generated code. */
 void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
-/* RECOMP_VBLANK's mode (kernel_bridge.c): off when unset; the tick v0.14.0
- * had when set; the 60 Hz schedule with the vblank-ack thread when it is
- * "paced" or paced_wanted (the gate or the flip hold is on). Pure,
- * for tests/vblank_ack. */
+/* RECOMP_VBLANK's mode (kernel_bridge.c): off when unset, empty or "0",
+ * even with paced_wanted; the 60 Hz schedule with the vblank-ack thread when
+ * it is "paced" or paced_wanted (the gate or the flip hold is on); otherwise
+ * the tick v0.14.0 had. Pure, for tests/vblank_ack. */
 enum { XBOX_VBLANK_OFF, XBOX_VBLANK_TICK, XBOX_VBLANK_PACED };
 int xbox_VblankMode(const char *env, int paced_wanted);
 

@@ -98,6 +98,8 @@ static const path_rule s_rules[] = {
     /* E:, the game and save partition: UDATA and TDATA. The game dir unless
      * RECOMP_HDD_DIR moves it. */
     { "\\Device\\Harddisk0\\Partition1\\",    TO_HDD, NULL,    NULL          },
+    /* The bare device, for a title that opens the volume itself (upstream #291). */
+    { "\\Device\\CdRom0",                     TO_GAME, NULL,   NULL          },
     /* The rest of the disk. Partition 0 is the whole raw device, 2 holds
      * system data, and 3-5 are the per-title caches behind X:, Y: and Z:.
      * Without these the path layer reported "Unrecognized Xbox path" and

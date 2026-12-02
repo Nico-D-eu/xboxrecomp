@@ -545,6 +545,16 @@ static uint32_t bus_va(uint32_t a)
      * (XBOX_PHYS_LOWRAM_BASE in kernel.h) -- unambiguous, unlike below. */
     if (a >= XBOX_PHYS_LOWRAM_BASE && a < XBOX_PHYS_LOWRAM_END)
         return a - XBOX_PHYS_LOWRAM_BASE;
+    /* Upstream's name for a heap page: its alias in the first RAM mirror
+     * (xbox_PhysRamName), folded back to the heap address as upstream's
+     * bus_resolve does. With an alias of the window size those names are the
+     * range above and fold the same way; this is asked only past that range,
+     * so it changes nothing while the kernel numbers memory as above. */
+    if (a >= XBOX_PHYS_LOWRAM_END) {
+        uint32_t alias = xbox_PhysRamAlias();
+        if (alias && a >= alias && a - alias < XBOX_CONTIG_SIZE)
+            return a - alias;
+    }
     /* The loaded image first. It sits at physical == virtual, and a driver
      * can hand the controller a buffer in its own .data: Amped 2's
      * GET_DESCRIPTOR data stage is at 0x0038C0F4. The contiguous arena's

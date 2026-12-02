@@ -28,31 +28,34 @@ def marker(va):
 
 
 def test_untraced_jcc_is_marked():
-    # je +1; nop; ret -- nothing before the je set the flags.
-    code = translate('7401' '90' 'c3')
+    # rdtsc; je +1; nop; ret -- nothing traced sets the je's flags. rdtsc
+    # leaves them untracked (_FLAGS_UNDEFINED); a read at the entry itself
+    # would take the caller's g_eflags instead.
+    code = translate('0f31' '7401' '90' 'c3')
     assert '_flags /* je' in code, code
-    assert marker(BASE) in code, code
+    assert marker(BASE + 2) in code, code
 
 
 def test_untraced_setcc_is_marked():
-    # nop; sete al; ret
-    code = translate('90' '0f94c0' 'c3')
+    # rdtsc; sete al; ret
+    code = translate('0f31' '0f94c0' 'c3')
     assert '_flags /* sete */' in code, code
-    assert marker(BASE + 1) in code, code
+    assert marker(BASE + 2) in code, code
 
 
 def test_untraced_cmovcc_is_marked():
-    # nop; cmove eax, edi; ret
-    code = translate('90' '0f44c7' 'c3')
+    # rdtsc; cmove eax, edi; ret
+    code = translate('0f31' '0f44c7' 'c3')
     assert '_flags /* cmove */' in code, code
-    assert marker(BASE + 1) in code, code
+    assert marker(BASE + 2) in code, code
 
 
 def test_untraced_loope_is_marked():
-    # top: nop; loope top; ret
-    code = translate('90' 'e1fd' 'c3')
+    # rdtsc; top: nop; loope top; ret -- the loop head is not the entry,
+    # so the back edge does not bring in the caller's g_eflags.
+    code = translate('0f31' '90' 'e1fd' 'c3')
     assert '(ecx != 0) && (_flags)' in code, code
-    assert marker(BASE + 1) in code, code
+    assert marker(BASE + 3) in code, code
 
 
 def test_traced_conditions_are_not_marked():

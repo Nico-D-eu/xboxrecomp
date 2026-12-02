@@ -131,15 +131,32 @@ def main():
         sys.exit(2)
 
 
-def _load_seed_functions(path):
-    """Load seed function addresses from a JSON file."""
+def _load_seed_functions(path, observed=None, not_functions=None):
+    """Load seed function addresses from a JSON file.
+
+    Entries marked "observed" (tools.seed_from_log writes them) are also
+    added to `observed` when a set is given.
+
+    Entries marked "not_function": true are never returned as seeds; they go
+    into `not_functions` when a set is given. This fork's discovery does not
+    take a not-function list (upstream's does), so main() only drops them.
+    """
     import json
     with open(path) as f:
         data = json.load(f)
     addrs = []
     for entry in data:
+        if isinstance(entry, dict) and "start" in entry and entry.get("not_function"):
+            if not_functions is not None:
+                not_functions.add(int(entry["start"], 16))
+            continue
         if isinstance(entry, dict) and "start" in entry:
-            addrs.append(int(entry["start"], 16))
+            addr = int(entry["start"], 16)
+            addrs.append(addr)
+            if observed is not None and (
+                    entry.get("observed")
+                    or "observed at runtime" in entry.get("note", "")):
+                observed.add(addr)
         elif isinstance(entry, int):
             addrs.append(entry)
     return addrs

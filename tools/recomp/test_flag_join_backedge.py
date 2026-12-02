@@ -74,12 +74,12 @@ def test_disagreeing_predecessors_read_zf_from_the_snapshot():
     # flags come from a different operand. No register answers ZF for both,
     # but both left their result in _fa, so ZF is (_fa == 0) either way.
     #   +0  sub eax, ecx
-    #   +2  jmp +3            -> the jz at +5
+    #   +2  jz +1             -> the jz at +5
     #   +4  inc edx           (falls through to the jz, different flag source)
     #   +5 L: jz +1
     #   +7  ret
     image = (b"\x29\xC8"          # sub eax, ecx
-             b"\xEB\x01"          # jmp +1 -> +5
+             b"\x74\x01"          # jz +1 -> +5; both predecessors reachable
              b"\x42"              # inc edx
              b"\x74\x00"          # jz +0 -> +7
              b"\xC3")             # ret

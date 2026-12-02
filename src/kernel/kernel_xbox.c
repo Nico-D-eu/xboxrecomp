@@ -149,7 +149,22 @@ LONG xbox_VideoModesFlags(void)
         return cached;
     env = getenv("RECOMP_VIDEO_MODES");
     if (!env) {
-        cached = -1;
+        /* Upstream's opt-ins (#320): RECOMP_VIDEO_WIDESCREEN=1 and
+         * RECOMP_VIDEO_480P=1 add to NTSC 480i with the 60 Hz bit. Routed
+         * through here so they get the AV region and HDTV pack too, which
+         * XAPI needs before it passes 480p on. */
+        const char *ws = getenv("RECOMP_VIDEO_WIDESCREEN");
+        const char *p480 = getenv("RECOMP_VIDEO_480P");
+        int want_ws = ws && strcmp(ws, "1") == 0;
+        int want_480 = p480 && strcmp(p480, "1") == 0;
+
+        if (!want_ws && !want_480) {
+            cached = -1;
+            return cached;
+        }
+        cached = XC_VIDEO_FLAGS_60Hz
+               | (want_ws ? XC_VIDEO_FLAGS_WIDESCREEN : 0)
+               | (want_480 ? XC_VIDEO_FLAGS_HDTV_480p : 0);
         return cached;
     }
 
@@ -279,7 +294,7 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* NTSC with widescreen and HDTV support enabled */
+        /* RECOMP_VIDEO_MODES or the upstream opt-ins when set (xbox_VideoModesFlags). */
         if (ValueLength >= sizeof(ULONG)) {
             /* Without RECOMP_VIDEO_MODES this keeps the old value, which was
              * meant as widescreen + HD but sits in the low bits that
