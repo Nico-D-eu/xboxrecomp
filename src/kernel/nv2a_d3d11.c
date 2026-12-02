@@ -3873,6 +3873,28 @@ static int present_frame(RtEntry *rt, uint32_t w, uint32_t h)
     present_shot();
     IDXGISwapChain1_Present(s_swap, 0, 0);
     s_last_present_ms = GetTickCount64();
+    /* Wide screens (RECOMP_ASPECT): the project keeps the title's 2D at 16:9
+     * proportions in the middle, so a screen drawn only by 2D (a menu over a
+     * full-screen picture) no longer reaches the sides, and what the surface
+     * held there frames ago would show. Clear the strips outside the middle
+     * 16:9 of the surface just shown, before the title draws into it again;
+     * 3D covers them anyway. RECOMP_ASPECT_BARS=0 keeps them. */
+    if (rt && s_ctx1 && w * 9 > h * 15 && w * 9 < h * 17) {
+        extern double xbox_AspectRatio(double window_aspect);
+        static int bars = -1;
+        double a = xbox_AspectRatio(0);
+        if (bars < 0) {
+            const char *e = getenv("RECOMP_ASPECT_BARS");
+            bars = !(e && *e == '0');
+        }
+        if (bars && a > 0) {
+            const float black[4] = { 0, 0, 0, 1 };
+            LONG side = (LONG)((double)w * (1.0 - (16.0 / 9.0) / a) * 0.5);
+            D3D11_RECT r[2] = { { 0, 0, side, (LONG)h }, { (LONG)w - side, 0, (LONG)w, (LONG)h } };
+            if (side > 0)
+                ID3D11DeviceContext1_ClearView(s_ctx1, (ID3D11View *)rt->rtv, black, r, 2);
+        }
+    }
     return 1;
 }
 
