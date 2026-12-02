@@ -584,6 +584,11 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     }
 }
 
+/* kernel_hal.c: a thread that holds the dispatch lock lets go of it while it
+ * blocks on a critical section held by another (see there). */
+extern int  xbox_DispatchLockDropForWait(void);
+extern void xbox_DispatchLockRetakeAfterWait(int cookie);
+
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
     if (g_cs_single_mode == 2) {           /* guest-struct mode */
@@ -613,6 +618,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                     return;
                 }
                 HANDLE sem = xbox_cs_sem(gva, 1);
+                int disp = xbox_DispatchLockDropForWait();
                 if (sem) {
                     WaitForSingleObject(sem, INFINITE);
                     *owner = me;
@@ -626,6 +632,7 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                     *owner = me;
                     *rec = 1;
                 }
+                xbox_DispatchLockRetakeAfterWait(disp);
             }
             return;
         }
@@ -690,7 +697,11 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
     /* Contended: the holder is a guest thread that needs the CPU to leave
      * it (RECOMP_GUEST_LOCK), so tell the waiters the CPU is free now. */
     xbox_GuestCpuBlocked();
-    EnterCriticalSection(cs);
+    {
+        int disp = xbox_DispatchLockDropForWait();
+        EnterCriticalSection(cs);
+        xbox_DispatchLockRetakeAfterWait(disp);
+    }
     xbox_cs_note_owner(cs);
     if (g_cs_contention_reports <= 16) {
         fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",

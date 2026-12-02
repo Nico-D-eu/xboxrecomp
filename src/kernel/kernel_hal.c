@@ -455,6 +455,49 @@ void xbox_DispatchLockResume(int depth, int dpc)
     }
 }
 
+/* The same for any thread about to block on a contended guest lock (a
+ * critical section) while it holds the dispatch lock, DPC or not. On the
+ * console a thread at DISPATCH_LEVEL never meets a critical section held by
+ * another: one processor, so the owner is not running. Here the owner runs
+ * on another core, and when it next raises it queues behind the waiter, so
+ * the two wait each other out until a raise times out (250 ms, then the
+ * 1000 ms of a DPC hold). Amped 2: XACT's IRQL guard raises at 0x0030E3A3
+ * and then enters a DirectSound critical section; about once an hour its
+ * owner was itself raising, a 1-3 s hitch in a level (2026-12-02 soak:
+ * 2936 ms). Only the blocking wait goes without the lock; the waiter runs no
+ * guest code meanwhile. Returns a cookie for xbox_DispatchLockRetakeAfterWait,
+ * 0 if this thread did not own the lock. RECOMP_CS_KEEP_DISPATCH=1: the old
+ * way. */
+int xbox_DispatchLockDropForWait(void)
+{
+    static int keep = -1;
+    int dpc, depth;
+    if (keep < 0)
+        keep = getenv("RECOMP_CS_KEEP_DISPATCH") != NULL;
+    if (keep || s_disp_owner != (LONG)GetCurrentThreadId())
+        return 0;
+    dpc = s_disp_dpc != 0;
+    depth = xbox_DispatchLockSuspend();
+    if (depth <= 0)
+        return 0;
+    {
+        static volatile LONG said;
+        if (InterlockedIncrement(&said) <= 8) {
+            fprintf(stderr, "  [IRQL] tid %lu lets go of the dispatch lock (depth %d%s) while it"
+                            " waits for a guest lock, raised at guest 0x%08X\n",
+                    (unsigned long)GetCurrentThreadId(), depth, dpc ? ", a DPC" : "", s_disp_site);
+            fflush(stderr);
+        }
+    }
+    return depth * 2 + dpc;
+}
+
+void xbox_DispatchLockRetakeAfterWait(int cookie)
+{
+    if (cookie > 0)
+        xbox_DispatchLockResume(cookie / 2, cookie & 1);
+}
+
 /* The level (see dispatch_lock_level): callers test >= 1 or >= 2. */
 int xbox_DispatchLockEnabled(void)
 {
