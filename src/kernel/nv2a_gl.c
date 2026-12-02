@@ -2246,6 +2246,52 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
     s_vp_w = s_vp_h = 0;            /* bind_targets sets the viewport again */
 }
 
+/* Wide screens (RECOMP_ASPECT): the project keeps the title's 2D at 16:9
+ * proportions in the middle, so a screen drawn only by 2D (a menu over a
+ * full-screen picture) no longer reaches the sides, and what the surface held
+ * there frames ago would show. Clear the strips outside the middle 16:9 of
+ * the surface just shown, before the title draws into it again; 3D covers
+ * them anyway. RECOMP_ASPECT_BARS=0 keeps them. (nv2a_d3d11.c does the same.) */
+static void clear_wide_bars(const GlSurface *e)
+{
+    extern double xbox_AspectRatio(double window_aspect);
+    static int bars = -1;
+    GLint sw = (GLint)(e->w * (uint32_t)gpu_scale()), sh = (GLint)(e->h * (uint32_t)gpu_scale());
+    GLint side, box[4];
+    GLboolean scissor, cm[4];
+    double a;
+
+    if ((int64_t)sw * 9 <= (int64_t)sh * 15 || (int64_t)sw * 9 >= (int64_t)sh * 17)
+        return;
+    if (bars < 0) {
+        const char *v = getenv("RECOMP_ASPECT_BARS");
+        bars = !(v && *v == '0');
+    }
+    a = xbox_AspectRatio(0);
+    if (!bars || a <= 0)
+        return;
+    side = (GLint)((double)sw * (1.0 - (16.0 / 9.0) / a) * 0.5);
+    if (side <= 0)
+        return;
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_SCISSOR_BOX, box);
+    glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_rfbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, e->obj, 0);
+    glEnable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glScissor(0, 0, side, sh);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(sw - side, 0, side, sh);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glScissor(box[0], box[1], box[2], box[3]);
+    if (!scissor)
+        glDisable(GL_SCISSOR_TEST);
+    glColorMask(cm[0], cm[1], cm[2], cm[3]);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+}
+
 static void one_window_present(const GlSurface *e)
 {
     one_window_blit(e->obj, (GLint)(e->w * (uint32_t)gpu_scale()),
@@ -2334,8 +2380,10 @@ static void flip_impl(uint32_t color_va)
                 const char *v = getenv("RECOMP_GL_SHOT");
                 shots = v && atoi(v) > 0;
             }
-            if (!shots)
+            if (!shots) {
+                clear_wide_bars(e);
                 return;        /* else read back too, for RECOMP_GL_SHOT */
+            }
         }
     }
 
@@ -2361,6 +2409,7 @@ static void flip_impl(uint32_t color_va)
     s_pbo_w[k] = sw;
     s_pbo_h[k] = sh;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
+    clear_wide_bars(e);             /* after the read: GL keeps the order */
 
     /* Show the one started at the last flip. */
     j = k ^ 1;

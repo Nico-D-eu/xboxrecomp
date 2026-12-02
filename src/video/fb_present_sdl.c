@@ -50,6 +50,8 @@
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
 
+double xbox_AspectRatio(double window_aspect);    /* kernel.h */
+
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
 #define FB_W 640u
@@ -369,6 +371,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     int one_window;
     SDL_Texture *tex = NULL;
     uint32_t tex_bpp = 0, tex_w = 0, tex_h = 0, fw = FB_W, fh = FB_H;
+    int log_w = 0;                  /* the renderer's logical width, set */
     uint64_t shown_seq = 0, t_title = 0, flips_title = 0;
     const char *e;
     int vsync, scale, quit = 0, guest_done = 0, dirty = 1;
@@ -531,8 +534,9 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 tex_w = fw;
                 tex_h = fh;
                 /* A GPU back end's frame is the title's own size (1280x720
-                 * in HD modes): letterbox to that shape, not to 640x480. */
-                SDL_RenderSetLogicalSize(ren, (int)fw, (int)fh);
+                 * in HD modes): letterbox to that shape, not to 640x480
+                 * (set below, with the wide-screen shape). */
+                log_w = 0;
             }
             if (tex)
                 SDL_UpdateTexture(tex, NULL, px, (int)pitch);
@@ -540,6 +544,20 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         }
         if (dirty && ren) {
             dirty = 0;
+            if (tex) {
+                /* A wide screen (RECOMP_ASPECT, kernel.h): a 16:9 frame drawn
+                 * with a wider projection is shown at that shape. */
+                int ow = 0, oh = 0, lw = (int)tex_w;
+                double a;
+                SDL_GetRendererOutputSize(ren, &ow, &oh);
+                a = xbox_AspectRatio(oh > 0 ? (double)ow / (double)oh : 0.0);
+                if (a > 0 && tex_w * 9 > tex_h * 15 && tex_w * 9 < tex_h * 17)
+                    lw = (int)((double)tex_h * a + 0.5);
+                if (lw != log_w) {
+                    SDL_RenderSetLogicalSize(ren, lw, (int)tex_h);
+                    log_w = lw;
+                }
+            }
             SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
             SDL_RenderClear(ren);
             if (tex)
