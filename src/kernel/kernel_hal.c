@@ -2096,10 +2096,53 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
  * ========================================================================= */
 #define XBOX_TSC_HZ 733333333ull
 
+/* RECOMP_CLOCK_TRACE=1: who reads the time stamp counter, and how often.
+ * Every 10 s, the reads per second and the commonest return addresses on the
+ * guest stack (for a leaf like XAPI's QueryPerformanceCounter, its caller).
+ * Answers whether a title advances by measured time or by frames. Off by
+ * default: a hot path. */
+static void tsc_trace(void)
+{
+    enum { SLOTS = 16 };
+    static struct { volatile LONG ra, n; } s_ra[SLOTS];
+    static volatile LONG s_total, s_other;
+    static volatile LONGLONG s_last_ms;
+    uint32_t ra = g_esp ? *(uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp) : 0;
+    LONGLONG now = (LONGLONG)GetTickCount64();
+    int i;
+
+    InterlockedIncrement(&s_total);
+    for (i = 0; i < SLOTS; i++) {
+        LONG cur = s_ra[i].ra;
+        if (cur == (LONG)ra) { InterlockedIncrement(&s_ra[i].n); break; }
+        if (cur == 0 && InterlockedCompareExchange(&s_ra[i].ra, (LONG)ra, 0) == 0) {
+            InterlockedIncrement(&s_ra[i].n);
+            break;
+        }
+    }
+    if (i == SLOTS)
+        InterlockedIncrement(&s_other);
+    if (!s_last_ms)
+        s_last_ms = now;
+    if (now - s_last_ms >= 10000) {
+        LONGLONG span = now - s_last_ms;
+        s_last_ms = now;
+        fprintf(stderr, "  [CLOCK] %.1f TSC reads/s; by return address:",
+                (double)InterlockedExchange(&s_total, 0) * 1000.0 / (double)span);
+        for (i = 0; i < SLOTS; i++) {
+            LONG n = InterlockedExchange(&s_ra[i].n, 0);
+            if (n)
+                fprintf(stderr, " %08X:%.1f/s", (unsigned)s_ra[i].ra, (double)n * 1000.0 / (double)span);
+        }
+        fprintf(stderr, " other:%.1f/s\n", (double)InterlockedExchange(&s_other, 0) * 1000.0 / (double)span);
+    }
+}
+
 uint64_t xbox_ReadTimeStampCounter(void)
 {
     static LARGE_INTEGER freq;
     static LARGE_INTEGER origin;
+    static int trace = -1;
     LARGE_INTEGER now;
 
     if (freq.QuadPart == 0) {
@@ -2108,6 +2151,10 @@ uint64_t xbox_ReadTimeStampCounter(void)
         if (freq.QuadPart == 0)
             freq.QuadPart = 1;
     }
+    if (trace < 0)
+        trace = getenv("RECOMP_CLOCK_TRACE") != NULL;
+    if (trace)
+        tsc_trace();
     QueryPerformanceCounter(&now);
 
     {
