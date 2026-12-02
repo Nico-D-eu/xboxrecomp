@@ -3771,7 +3771,7 @@ static int present_frame(RtEntry *rt, uint32_t w, uint32_t h)
     UINT cw, ch;
     D3D11_VIEWPORT vp;
     D3D11_MAPPED_SUBRESOURCE m;
-    float scale;
+    float scale, pw;
 
     if (s_present_mode < 0) {
         const char *e = getenv("RECOMP_GPU_PRESENT");
@@ -3813,10 +3813,17 @@ static int present_frame(RtEntry *rt, uint32_t w, uint32_t h)
         const float black[4] = { 0, 0, 0, 1 };
         ID3D11DeviceContext_ClearRenderTargetView(s_ctx, s_bb_rtv, black);
     }
-    /* Letterbox the title's picture into the window. */
-    scale = (float)cw / (float)w < (float)ch / (float)h ? (float)cw / (float)w
-                                                       : (float)ch / (float)h;
-    vp.Width = (float)w * scale;
+    /* Letterbox the title's picture into the window. A wide screen
+     * (RECOMP_ASPECT, kernel.h): a 16:9 picture drawn with a wider
+     * projection is shown at that width, so pw stands for its shape. */
+    {
+        extern double xbox_AspectRatio(double window_aspect);
+        double a = xbox_AspectRatio((double)cw / (double)ch);
+        pw = (a > 0 && w * 9 > h * 15 && w * 9 < h * 17) ? (float)((double)h * a) : (float)w;
+    }
+    scale = (float)cw / pw < (float)ch / (float)h ? (float)cw / pw
+                                                  : (float)ch / (float)h;
+    vp.Width = pw * scale;
     vp.Height = (float)h * scale;
     vp.TopLeftX = ((float)cw - vp.Width) * 0.5f;
     vp.TopLeftY = ((float)ch - vp.Height) * 0.5f;
@@ -4138,16 +4145,19 @@ static volatile LONG s_flips_queued, s_flips_done;
 /* At most one presented frame per sixtieth of a second, on this thread's
  * clock: the display's pace, which the executor then follows through
  * nv2a_d3d11_frames_in_flight instead of sleeping itself. */
+extern int xbox_FrameRateHz(void);   /* kernel_hal.c: RECOMP_FRAME_RATE */
 static void pace_display(void)
 {
     static LARGE_INTEGER qf;
-    static LONGLONG due;
+    static LONGLONG due, frame;                 /* ticks per frame */
     static int off = -1;
     LARGE_INTEGER now;
 
     if (off < 0) {
-        off = getenv("RECOMP_FLIP_NOWAIT") != NULL;
+        int hz = xbox_FrameRateHz();            /* RECOMP_FRAME_RATE, 60 unset */
+        off = hz == 0;
         QueryPerformanceFrequency(&qf);
+        frame = hz ? qf.QuadPart / hz : 0;
     }
     if (off)
         return;
@@ -4202,9 +4212,10 @@ static void pace_display(void)
             }
         }
     }
-    /* Keep the 60 Hz schedule through a late frame; resync after a stall. */
-    due = (due && now.QuadPart - due < qf.QuadPart / 30) ? due + qf.QuadPart / 60
-                                                       : now.QuadPart + qf.QuadPart / 60;
+    /* Keep the schedule through a late frame; resync after a stall (a
+     * frame more than 1/30 s late at any rate). */
+    due = (due && now.QuadPart - due < qf.QuadPart / 30) ? due + frame
+                                                       : now.QuadPart + frame;
 }
 
 LONGLONG g_d3d11_idle_ticks;

@@ -2187,12 +2187,19 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
     SDL_GL_GetDrawableSize(s_win, &ww, &wh);
     if (ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0)
         return;
-    if ((int64_t)ww * sh > (int64_t)wh * sw) {     /* window wider: pillarbox */
-        dh = wh;
-        dw = (GLint)((int64_t)wh * sw / sh);
-    } else {
-        dw = ww;
-        dh = (GLint)((int64_t)ww * sh / sw);
+    {   /* A wide screen (RECOMP_ASPECT, kernel.h): a 16:9 frame drawn with a
+         * wider projection is shown at that shape. */
+        extern double xbox_AspectRatio(double window_aspect);
+        double a = xbox_AspectRatio((double)ww / (double)wh);
+        GLint shape_w = (a > 0 && (int64_t)sw * 9 > (int64_t)sh * 15 && (int64_t)sw * 9 < (int64_t)sh * 17)
+                      ? (GLint)((double)sh * a) : sw;
+        if ((int64_t)ww * sh > (int64_t)wh * shape_w) {   /* window wider: pillarbox */
+            dh = wh;
+            dw = (GLint)((int64_t)wh * shape_w / sh);
+        } else {
+            dw = ww;
+            dh = (GLint)((int64_t)ww * sh / shape_w);
+        }
     }
     dx = (ww - dw) / 2;
     dy = (wh - dh) / 2;
@@ -2810,15 +2817,19 @@ void nv2a_gl_clear(const Nv2aHwDraw *d, uint32_t flags, uint32_t color, uint32_t
  * here (it presents on its own thread), so without this the title ran at
  * whatever the GPU managed, 150-175 fps under WSLg. RECOMP_FLIP_NOWAIT
  * turns it off. */
+extern int xbox_FrameRateHz(void);   /* kernel_hal.c: RECOMP_FRAME_RATE */
 static void pace_display(void)
 {
-    static const uint64_t frame = 1000000000ull / 60;
+    static uint64_t frame;                       /* ns per frame; 0: unpaced */
     static uint64_t due;
     static int off = -1;
     uint64_t now;
 
-    if (off < 0)
-        off = getenv("RECOMP_FLIP_NOWAIT") != NULL;
+    if (off < 0) {
+        int hz = xbox_FrameRateHz();             /* RECOMP_FRAME_RATE, 60 unset */
+        off = hz == 0;
+        frame = hz ? 1000000000ull / (uint64_t)hz : 0;
+    }
     if (off)
         return;
     now = now_ns();
@@ -2832,7 +2843,7 @@ static void pace_display(void)
         }
         now = now_ns();
     }
-    /* Keep the 60 Hz schedule through a late frame; resync after a stall. */
+    /* Keep the schedule through a late frame; resync after a stall. */
     due = (due && now - due < 2 * frame) ? due + frame : now + frame;
 }
 

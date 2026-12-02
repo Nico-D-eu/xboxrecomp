@@ -1362,6 +1362,23 @@ void xbox_VblankArmBits(volatile uint32_t *pcrtc_intr, volatile LONG *tick_busy,
  * has come (or a vblank is being raised) within the last second. */
 int xbox_VblankAckHeld(void);
 
+/* The rate the host shows frames at, in Hz, for the flip pacers
+ * (nv2a_d3d11.c, nv2a_gl.c, xbox_PresentPace): RECOMP_FRAME_RATE. Unset, 60,
+ * the console's rate. "display": the monitor's refresh rate. "unlimited" or
+ * 0 (or RECOMP_FLIP_NOWAIT): no pacing, 0 returned. Otherwise 30 to 1000.
+ * The guest's own vblank stays at 60 Hz either way; a title that measures
+ * its frame time (Amped 2 does) then simply draws more frames. */
+int xbox_FrameRateHz(void);
+
+/* Wide and ultrawide (RECOMP_ASPECT): the width/height the picture is shown
+ * at, for a title that renders 16:9 with a projection made that wide (the
+ * project patches the title's camera; the presenters fit the frame to this
+ * shape instead of 16:9). "21:9", "32:9", "W:H" or a number; "window" (or
+ * "auto") is the window's own shape, window_aspect (presenters pass it every
+ * present; 0 asks for the last one). 0 when unset, or when the shape is 16:9
+ * or narrower: nothing changes then. */
+double xbox_AspectRatio(double window_aspect);
+
 #ifdef __cplusplus
 }
 #endif

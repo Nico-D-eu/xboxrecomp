@@ -2096,6 +2096,89 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
  * ========================================================================= */
 #define XBOX_TSC_HZ 733333333ull
 
+/* The host frame rate (kernel.h). Read once: the pacers ask every frame. */
+#if !defined(_WIN32)
+#include <SDL.h>
+#endif
+int xbox_FrameRateHz(void)
+{
+    static int hz = -1;
+    const char *v;
+
+    if (hz >= 0)
+        return hz;
+    v = getenv("RECOMP_FRAME_RATE");
+    if (getenv("RECOMP_FLIP_NOWAIT")) {
+        hz = 0;
+    } else if (!v || !*v) {
+        hz = 60;
+    } else if (!strcmp(v, "unlimited") || !strcmp(v, "off") || !strcmp(v, "0")) {
+        hz = 0;
+    } else if (!strcmp(v, "display")) {
+#if defined(_WIN32)
+        DEVMODEA dm;
+        ZeroMemory(&dm, sizeof dm);
+        dm.dmSize = sizeof dm;
+        hz = EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm) ? (int)dm.dmDisplayFrequency : 0;
+#else
+        SDL_DisplayMode m;
+        hz = SDL_WasInit(SDL_INIT_VIDEO) && SDL_GetCurrentDisplayMode(0, &m) == 0 ? m.refresh_rate : 0;
+#endif
+        /* 0 or 1 is "the hardware's default" in Windows' answer. */
+        if (hz < 30)
+            hz = 60;
+    } else {
+        hz = atoi(v);
+        if (hz < 30)
+            hz = 30;
+        if (hz > 1000)
+            hz = 1000;
+    }
+    if (hz)
+        fprintf(stderr, "  [PACE] frame rate: %d Hz\n", hz);
+    else
+        fprintf(stderr, "  [PACE] frame rate: unlimited\n");
+    return hz;
+}
+
+/* The display aspect (kernel.h). "21:9" is read as the 64:27 of 2560x1080
+ * screens, since that is what such a monitor is; other W:H as written. */
+double xbox_AspectRatio(double window_aspect)
+{
+    static int mode = -1;                 /* 0 off, 1 fixed, 2 the window's */
+    static double fixed;
+    static volatile double s_window;      /* the presenter's last window shape */
+    double a;
+
+    /* The presenters pass the window's shape on every present; a caller
+     * that doesn't know it (the project's camera patch) passes 0 and gets
+     * the last one. */
+    if (window_aspect > 0)
+        s_window = window_aspect;
+    else
+        window_aspect = s_window;
+    if (mode < 0) {
+        const char *v = getenv("RECOMP_ASPECT");
+        double w = 0, h = 0;
+        mode = 0;
+        if (v && (!strcmp(v, "window") || !strcmp(v, "auto")))
+            mode = 2;
+        else if (v && !strcmp(v, "21:9"))
+            fixed = 64.0 / 27.0, mode = 1;
+        else if (v && sscanf(v, "%lf:%lf", &w, &h) == 2 && w > 0 && h > 0)
+            fixed = w / h, mode = 1;
+        else if (v && *v && (fixed = atof(v)) > 0)
+            mode = 1;
+        if (mode)
+            fprintf(stderr, "  [ASPECT] wide picture: %s\n", mode == 2 ? "the window's shape" : v);
+    }
+    a = mode == 2 ? window_aspect : mode == 1 ? fixed : 0;
+    /* Up to 16:9 is the title's own mode; past 4 (32:9 is 3.56) is a mistake. */
+    if (a < 16.0 / 9.0 + 0.01 || a > 4.0)
+        return 0;
+    return a;
+}
+
 /* RECOMP_CLOCK_TRACE=1: who reads the time stamp counter, and how often.
  * Every 10 s, the reads per second and the commonest return addresses on the
  * guest stack (for a leaf like XAPI's QueryPerformanceCounter, its caller).

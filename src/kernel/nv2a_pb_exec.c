@@ -3003,15 +3003,19 @@ void xbox_PresentPace(void)
     LARGE_INTEGER now;
     LONGLONG due;
 
+    static LONGLONG frame;                      /* ticks per frame */
+
     if (off < 0) {
-        off = getenv("RECOMP_FLIP_NOWAIT") != NULL;
+        int hz = xbox_FrameRateHz();            /* RECOMP_FRAME_RATE, 60 unset */
+        off = hz == 0;
         QueryPerformanceFrequency(&qf);
+        frame = hz ? qf.QuadPart / hz : 0;
     }
     s_present_paced = 1;
     if (off)
         return;
     QueryPerformanceCounter(&now);
-    due = last + qf.QuadPart / 60;
+    due = last + frame;
     while (last && now.QuadPart < due) {
         if (due - now.QuadPart > qf.QuadPart / 500)
             Sleep(1);
@@ -3020,7 +3024,7 @@ void xbox_PresentPace(void)
         QueryPerformanceCounter(&now);
     }
     /* A frame late does not bank time for the next one. */
-    last = (last && now.QuadPart - due < qf.QuadPart / 60) ? due : now.QuadPart;
+    last = (last && now.QuadPart - due < frame) ? due : now.QuadPart;
     /* One line per 600 presents: the rate, and how much of it was waiting. */
     {
         static unsigned n;
