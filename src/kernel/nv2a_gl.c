@@ -129,17 +129,28 @@ static uint32_t color_bpp(uint32_t format)
  * it -- and only the GL textures are larger. Nothing here writes rendered
  * pixels back into guest memory, so the title cannot tell. 1 (default) to 8.
  * The frame goes to the window through the CPU, so each step up costs
- * read-back bandwidth: 2 is 14.7 MB a frame at 1280x720. */
-static int gpu_scale(void)
+ * read-back bandwidth: 2 is 14.7 MB a frame at 1280x720.
+ *
+ * Fractional scales work too (2026-12-05), as in nv2a_d3d11.c: 1.5 is
+ * 1920x1080 for a 1280x720 title. Sizes and rectangles go through gpu_px,
+ * which rounds, so surfaces, viewports and scissors agree to the pixel. */
+static float gpu_scale(void)
 {
-    static int sc = 0;
-    if (!sc) {
+    static float sc = 0.0f;
+    if (sc == 0.0f) {
         const char *e = getenv("RECOMP_GPU_SCALE");
-        sc = e ? atoi(e) : 1;
-        if (sc < 1) sc = 1;
-        if (sc > 8) sc = 8;
+        float v = e && *e ? (float)atof(e) : 1.0f;
+        if (!(v >= 1.0f)) v = 1.0f;         /* also catches NaN */
+        if (v > 8.0f) v = 8.0f;
+        sc = v;
     }
     return sc;
+}
+
+/* A guest size or coordinate in scaled pixels. */
+static uint32_t gpu_px(uint32_t v)
+{
+    return (uint32_t)((double)v * gpu_scale() + 0.5);
 }
 
 static int draw_init(void);
@@ -299,8 +310,8 @@ static GlSurface *surface(GlSurface *tab, uint32_t va, uint32_t w, uint32_t h, i
     if (color) {
         glGenTextures(1, &e->obj);
         glBindTexture(GL_TEXTURE_2D, e->obj);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)(w * gpu_scale()),
-                     (GLsizei)(h * gpu_scale()), 0, GL_RGBA8_FMT, GL_RGBA8_TYPE, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)gpu_px(w),
+                     (GLsizei)gpu_px(h), 0, GL_RGBA8_FMT, GL_RGBA8_TYPE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         /* One level: complete under any sampler, mipmapped ones too. */
@@ -310,8 +321,8 @@ static GlSurface *surface(GlSurface *tab, uint32_t va, uint32_t w, uint32_t h, i
          * as shadow maps (the shader compares, stage tz<n>). */
         glGenTextures(1, &e->obj);
         glBindTexture(GL_TEXTURE_2D, e->obj);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, (GLsizei)(w * gpu_scale()),
-                     (GLsizei)(h * gpu_scale()), 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, (GLsizei)gpu_px(w),
+                     (GLsizei)gpu_px(h), 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -377,7 +388,7 @@ static int bind_targets(const Nv2aHwDraw *d, int want_color, int want_depth,
     if (!s_att_complete)
         return 0;
     if (s_vp_w != *w || s_vp_h != *h) {
-        glViewport(0, 0, (GLsizei)(*w * gpu_scale()), (GLsizei)(*h * gpu_scale()));
+        glViewport(0, 0, (GLsizei)gpu_px(*w), (GLsizei)gpu_px(*h));
         s_vp_w = *w;
         s_vp_h = *h;
     }
@@ -395,8 +406,9 @@ static void do_clear(const Nv2aHwDraw *d, uint32_t flags, uint32_t color, uint32
     if (!bind_targets(d, (flags & 0xF0u) != 0, (flags & 0x03u) != 0, &w, &h))
         return;
     glEnable(GL_SCISSOR_TEST);
-    glScissor((GLint)(d->clip_x * gpu_scale()), (GLint)(d->clip_y * gpu_scale()),
-              (GLsizei)(d->clip_w * gpu_scale()), (GLsizei)(d->clip_h * gpu_scale()));
+    glScissor((GLint)gpu_px(d->clip_x), (GLint)gpu_px(d->clip_y),
+              (GLsizei)(gpu_px(d->clip_x + d->clip_w) - gpu_px(d->clip_x)),
+              (GLsizei)(gpu_px(d->clip_y + d->clip_h) - gpu_px(d->clip_y)));
     /* A clear writes whatever the flags name, whatever the masks. */
     if ((flags & 0xF0u) && d->color_va) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -1883,8 +1895,9 @@ static void draw_impl(const Nv2aHwDraw *d)
     /* Fixed function: NV2A's values are GL's enums. */
     glUseProgram(prog);
     glEnable(GL_SCISSOR_TEST);
-    glScissor((GLint)(d->clip_x * gpu_scale()), (GLint)(d->clip_y * gpu_scale()),
-              (GLsizei)(d->clip_w * gpu_scale()), (GLsizei)(d->clip_h * gpu_scale()));
+    glScissor((GLint)gpu_px(d->clip_x), (GLint)gpu_px(d->clip_y),
+              (GLsizei)(gpu_px(d->clip_x + d->clip_w) - gpu_px(d->clip_x)),
+              (GLsizei)(gpu_px(d->clip_y + d->clip_h) - gpu_px(d->clip_y)));
     glColorMask((d->color_mask & 0x00010000u) != 0, (d->color_mask & 0x00000100u) != 0,
                 (d->color_mask & 0x00000001u) != 0, (d->color_mask & 0x01000000u) != 0);
     if (d->blend_enable) {
@@ -2040,8 +2053,7 @@ static uint32_t yuv_argb(int y, int u, int v)
 static void overlay_compose(const GlOverlay *o, uint32_t *px, uint32_t w, uint32_t h)
 {
     const uint8_t *src = guest() + o->va;
-    const uint32_t S = (uint32_t)gpu_scale();
-    const uint32_t ox = o->x * S, oy = o->y * S, ow = o->ow * S, oh = o->oh * S;
+    const uint32_t ox = gpu_px(o->x), oy = gpu_px(o->y), ow = gpu_px(o->ow), oh = gpu_px(o->oh);
     const XboxOverlaySource *rep = g_xbox_overlay_source;
     uint32_t dy, dx;
 
@@ -2155,13 +2167,12 @@ static void overlay_tick(void)
     if (now_ns() - s_last_present_ns < 16000000ull || !overlay_read(&o))
         return;
     if (!s_base) {                    /* nothing flipped yet: black, big enough */
-        const uint32_t S = (uint32_t)gpu_scale();
-        if (s_base_w < 640 * S)
-            s_base_w = 640 * S, s_base_h = 480 * S;
-        if ((o.x + o.ow) * S > s_base_w)
-            s_base_w = (o.x + o.ow) * S;
-        if ((o.y + o.oh) * S > s_base_h)
-            s_base_h = (o.y + o.oh) * S;
+        if (s_base_w < gpu_px(640))
+            s_base_w = gpu_px(640), s_base_h = gpu_px(480);
+        if (gpu_px(o.x + o.ow) > s_base_w)
+            s_base_w = gpu_px(o.x + o.ow);
+        if (gpu_px(o.y + o.oh) > s_base_h)
+            s_base_h = gpu_px(o.y + o.oh);
         if (!keep(&s_base, &s_base_cap, (size_t)s_base_w * s_base_h))
             return;
         memset(s_base, 0, (size_t)s_base_w * s_base_h * 4);
@@ -2256,7 +2267,7 @@ static void clear_wide_bars(const GlSurface *e)
 {
     extern double xbox_AspectRatio(double window_aspect);
     static int bars = -1;
-    GLint sw = (GLint)(e->w * (uint32_t)gpu_scale()), sh = (GLint)(e->h * (uint32_t)gpu_scale());
+    GLint sw = (GLint)gpu_px(e->w), sh = (GLint)gpu_px(e->h);
     GLint side, box[4];
     GLboolean scissor, cm[4];
     double a;
@@ -2294,8 +2305,7 @@ static void clear_wide_bars(const GlSurface *e)
 
 static void one_window_present(const GlSurface *e)
 {
-    one_window_blit(e->obj, (GLint)(e->w * (uint32_t)gpu_scale()),
-                    (GLint)(e->h * (uint32_t)gpu_scale()));
+    one_window_blit(e->obj, (GLint)gpu_px(e->w), (GLint)gpu_px(e->h));
 }
 
 /* One-window mode: a frame composed on the CPU (BGRA, the video overlay over
@@ -2390,8 +2400,8 @@ static void flip_impl(uint32_t color_va)
     /* Start this frame's read. */
     k = s_pbo_next;
     s_pbo_next ^= 1;
-    sw = e->w * (uint32_t)gpu_scale();
-    sh = e->h * (uint32_t)gpu_scale();
+    sw = gpu_px(e->w);
+    sh = gpu_px(e->h);
     need = (size_t)sw * sh * 4;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, s_pbo[k]);
     if (s_pbo_cap[k] < need) {
@@ -2950,7 +2960,7 @@ static void vis_write(uint32_t va, uint64_t samples)
     s[0] = (uint32_t)now;
     s[1] = (uint32_t)(now >> 32);
     /* In the guest's pixels: a scaled surface has S*S samples for each. */
-    s[2] = (uint32_t)(samples / (uint64_t)(gpu_scale() * gpu_scale()));
+    s[2] = (uint32_t)((double)samples / ((double)gpu_scale() * gpu_scale()) + 0.5);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     s[3] = 0;                                      /* done */
     s_vis_cache_va[k] = va;

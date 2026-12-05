@@ -971,17 +971,30 @@ static void rt_release(RtEntry *e)
  * scaled to match. Surfaces keep their guest size in RtEntry/DsEntry --
  * texture coordinates and the presenter's aspect work in it -- and only
  * the D3D11 textures are larger. The guest never reads the pixels back
- * (it cannot: they stay on the GPU), so it cannot tell. 1 (default) to 8. */
-static int gpu_scale(void)
+ * (it cannot: they stay on the GPU), so it cannot tell. 1 (default) to 8.
+ *
+ * Fractional scales work too (2026-12-05): 1.5 turns a 1280x720 title into
+ * 1920x1080, the most common display, and much lighter than drawing at 2x
+ * and scaling down. Every size and rectangle goes through gpu_px, which
+ * rounds, so a surface, its viewport, scissor and clear rectangles agree to
+ * the pixel. */
+static float gpu_scale(void)
 {
-    static int sc = 0;
-    if (!sc) {
+    static float sc = 0.0f;
+    if (sc == 0.0f) {
         const char *e = getenv("RECOMP_GPU_SCALE");
-        sc = e ? atoi(e) : 1;
-        if (sc < 1) sc = 1;
-        if (sc > 8) sc = 8;
+        float v = e && *e ? (float)atof(e) : 1.0f;
+        if (!(v >= 1.0f)) v = 1.0f;         /* also catches NaN */
+        if (v > 8.0f) v = 8.0f;
+        sc = v;
     }
     return sc;
+}
+
+/* A guest size or coordinate in scaled pixels. */
+static UINT gpu_px(uint32_t v)
+{
+    return (UINT)((double)v * gpu_scale() + 0.5);
 }
 
 static RtEntry *rt_find(uint32_t va)
@@ -1009,8 +1022,8 @@ static RtEntry *rt_get(uint32_t va, uint32_t w, uint32_t h)
     n.w = e && e->w > w ? e->w : w;
     n.h = e && e->h > h ? e->h : h;
     memset(&td, 0, sizeof td);
-    td.Width = n.w * (UINT)gpu_scale();
-    td.Height = n.h * (UINT)gpu_scale();
+    td.Width = gpu_px(n.w);
+    td.Height = gpu_px(n.h);
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1027,7 +1040,7 @@ static RtEntry *rt_get(uint32_t va, uint32_t w, uint32_t h)
     }
     s_st.rt_created++;
     if (e) {
-        D3D11_BOX box = { 0, 0, 0, e->w * (UINT)gpu_scale(), e->h * (UINT)gpu_scale(), 1 };
+        D3D11_BOX box = { 0, 0, 0, gpu_px(e->w), gpu_px(e->h), 1 };
         ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)n.tex, 0,
                 0, 0, 0, (ID3D11Resource *)e->tex, 0, &box);
         n.drawn_frame = e->drawn_frame;
@@ -1064,8 +1077,8 @@ static DsEntry *ds_get(uint32_t va, uint32_t w, uint32_t h)
     memset(&n, 0, sizeof n);
     n.va = va; n.w = w; n.h = h; n.used_frame = s_frame;
     memset(&td, 0, sizeof td);
-    td.Width = w * (UINT)gpu_scale();
-    td.Height = h * (UINT)gpu_scale();
+    td.Width = gpu_px(w);
+    td.Height = gpu_px(h);
     td.MipLevels = 1;
     td.ArraySize = 1;
     td.Format = DXGI_FORMAT_R24G8_TYPELESS;
@@ -2351,7 +2364,7 @@ static void do_draw(const Nv2aHwDraw *d)
      * the back buffer and draws only the text with the GPU. Bring those
      * pixels onto the surface before drawing over them. 32-bit only. */
     if (rt && rt->sig_frame != s_frame && color_bpp(d->format) == 4 && d->pitch
-            && gpu_scale() == 1 && guest_ok(rt->va, d->pitch * rt->h)) {
+            && gpu_scale() == 1.0f && guest_ok(rt->va, d->pitch * rt->h)) {
         uint64_t sig = rt_mem_sig(rt);
         if (rt->sig_frame && sig != rt->mem_sig) {
             D3D11_BOX box = { 0, 0, 0, rt->w, rt->h, 1 };
@@ -2818,14 +2831,14 @@ static void do_draw(const Nv2aHwDraw *d)
 
     /* Fixed-function state. */
     {
-        const int S = gpu_scale();
-        D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)(w * S), (float)(h * S), 0.0f, 1.0f };
+        const float S = gpu_scale();
+        D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)w * S, (float)h * S, 0.0f, 1.0f };
         D3D11_RECT sc;
         float bf[4];
-        sc.left = (LONG)(d->clip_x * S);
-        sc.top = (LONG)(d->clip_y * S);
-        sc.right = (LONG)((d->clip_x + d->clip_w) * S);
-        sc.bottom = (LONG)((d->clip_y + d->clip_h) * S);
+        sc.left = (LONG)gpu_px(d->clip_x);
+        sc.top = (LONG)gpu_px(d->clip_y);
+        sc.right = (LONG)gpu_px(d->clip_x + d->clip_w);
+        sc.bottom = (LONG)gpu_px(d->clip_y + d->clip_h);
         ID3D11DeviceContext_RSSetViewports(s_ctx, 1, &vp);
         ID3D11DeviceContext_RSSetScissorRects(s_ctx, 1, &sc);
         ID3D11DeviceContext_RSSetState(s_ctx, raster_state(d));
@@ -2881,10 +2894,10 @@ static void do_clear(const Nv2aHwDraw *d, uint32_t flags, uint32_t color,
             float c[4];
             D3D11_RECT r;
             unpack_argb(color, c);
-            r.left = (LONG)(d->clip_x * gpu_scale());
-            r.top = (LONG)(d->clip_y * gpu_scale());
-            r.right = (LONG)((d->clip_x + d->clip_w) * gpu_scale());
-            r.bottom = (LONG)((d->clip_y + d->clip_h) * gpu_scale());
+            r.left = (LONG)gpu_px(d->clip_x);
+            r.top = (LONG)gpu_px(d->clip_y);
+            r.right = (LONG)gpu_px(d->clip_x + d->clip_w);
+            r.bottom = (LONG)gpu_px(d->clip_y + d->clip_h);
             if (s_ctx1)
                 ID3D11DeviceContext1_ClearView(s_ctx1, (ID3D11View *)rt->rtv, c, &r, 1);
             else
@@ -3224,7 +3237,7 @@ static int post_active(void)
  * Leaves the back buffer bound. Returns 0 if a texture could not be made. */
 static int post_present(RtEntry *rt, uint32_t w, uint32_t h, const D3D11_VIEWPORT *vp)
 {
-    UINT sw = w * (UINT)gpu_scale(), sh = h * (UINT)gpu_scale();
+    UINT sw = gpu_px(w), sh = gpu_px(h);
     UINT ow = (UINT)vp->Width, oh = (UINT)vp->Height;
     ID3D11PixelShader *first = s_blit_fxaa_ps ? s_blit_fxaa_ps : s_blit_ps;
     int sharpen = s_sharpen > 0.0f && s_rcas_ps;
@@ -3697,11 +3710,11 @@ static void hud_draw(uint32_t rw, uint32_t rh)
                 SetTextColor(dc, RGB(255, 255, 255));
             }
             snprintf(text, sizeof text,
-                     "%.1f fps   game %ux%u x%d%s%s%s%s\n"
+                     "%.1f fps   game %ux%u x%g%s%s%s%s\n"
                      "texture pack: %u replaced, %u not in the pack\n"
                      "overlays: %s\n"
                      "build: %s",
-                     s_hud_fps, rw, rh, gpu_scale(),
+                     s_hud_fps, rw, rh, (double)gpu_scale(),
                      s_blit_fxaa_ps ? "   FXAA" : "",
                      getenv("RECOMP_GPU_ANISO") ? "   aniso" : "",
                      s_upscale && s_easu_ps ? "   FSR" : "",
@@ -3957,10 +3970,10 @@ static void gpu_shot(RtEntry *rt)
         return;
     last = GetTickCount();
     snprintf(path, sizeof path, "%s%04u.bmp", prefix, seq++);
-    shot_write(rt->tex, rt->w * (uint32_t)gpu_scale(), rt->h * (uint32_t)gpu_scale(), path);
+    shot_write(rt->tex, gpu_px(rt->w), gpu_px(rt->h), path);
     /* RECOMP_GPU_SHOT_MEM: the guest memory under the surface as well, to
      * see what the CPU put there. */
-    if (getenv("RECOMP_GPU_SHOT_MEM") && gpu_scale() == 1
+    if (getenv("RECOMP_GPU_SHOT_MEM") && gpu_scale() == 1.0f
             && (snprintf(path, sizeof path, "%s%04u_mem.bmp", prefix, seq - 1),
                 f = fopen(path, "wb")) != NULL) {
         const uint8_t *g = guest() + rt->va;
@@ -4057,7 +4070,7 @@ static void do_flip(uint32_t color_va)
             return;
         /* A scaled surface is not the guest's size, so there is nothing
          * to read back into guest memory. */
-        if (gpu_scale() > 1)
+        if (gpu_scale() > 1.0f)
             return;
     }
     /* The oldest copy first, then reuse its staging texture for this frame.
@@ -4472,7 +4485,8 @@ static uint32_t vis_cache_slot(uint32_t va)
 static void vis_write(VisQuery *v, UINT64 samples)
 {
     uint8_t *g = (uint8_t *)guest();
-    uint32_t va = v->va, sc = (uint32_t)(gpu_scale() * gpu_scale());
+    uint32_t va = v->va;
+    float sc = gpu_scale() * gpu_scale();
     if (!guest_ok(va, 16))
         return;
     {
@@ -4481,7 +4495,7 @@ static void vis_write(VisQuery *v, UINT64 samples)
         QueryPerformanceCounter(&now);
         s[0] = (uint32_t)now.QuadPart;
         s[1] = (uint32_t)(now.QuadPart >> 32);
-        s[2] = (uint32_t)(samples / (sc ? sc : 1));
+        s[2] = (uint32_t)((double)samples / sc + 0.5);
         MemoryBarrier();
         s[3] = 0;                                  /* done */
         s_vis_cache_va[k] = va;
