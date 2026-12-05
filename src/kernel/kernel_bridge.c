@@ -10985,7 +10985,76 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
     }
 }
 
+/* ── RECOMP_IO_TRACE=<ms>: file calls that take at least <ms> ──────────
+ * A title's file calls run on its own thread, often the game loop's, so a
+ * slow one is a frame the player sees stop (a save in the middle of a run).
+ * Set, the file bridges below are swapped for timed copies when the thunk
+ * table is filled; unset, nothing changes and nothing is measured. One line
+ * per slow call: the call, how long, the guest handle and the thread. */
+static double io_trace_ms(void)
+{
+    static double ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("RECOMP_IO_TRACE");
+        ms = (e && *e) ? atof(e) : 0;
+        if (ms < 0) ms = 0;
+    }
+    return ms;
+}
+
+static void io_trace_note(const char *name, uint32_t handle, LARGE_INTEGER a)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER b;
+    double ms;
+    QueryPerformanceCounter(&b);
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+    if (ms >= io_trace_ms())
+        fprintf(stderr, "  [IO] %s %.1f ms (handle 0x%08X, thread %lu)\n",
+                name, ms, handle, (unsigned long)GetCurrentThreadId());
+}
+
+/* The handle is the first argument of each of these, read before the call. */
+#define IO_TIMED_BRIDGE(fn)                                               \
+    static void timed_bridge_##fn(void)                                   \
+    {                                                                     \
+        uint32_t h = STACK_ARG(0);                                        \
+        LARGE_INTEGER a;                                                  \
+        QueryPerformanceCounter(&a);                                      \
+        bridge_##fn();                                                    \
+        io_trace_note(#fn, h, a);                                         \
+    }
+IO_TIMED_BRIDGE(NtCreateFile)
+IO_TIMED_BRIDGE(NtOpenFile)
+IO_TIMED_BRIDGE(NtReadFile)
+IO_TIMED_BRIDGE(NtWriteFile)
+IO_TIMED_BRIDGE(NtFlushBuffersFile)
+IO_TIMED_BRIDGE(NtSetInformationFile)
+IO_TIMED_BRIDGE(NtDeleteFile)
+IO_TIMED_BRIDGE(NtClose)
+
+static bridge_func_t bridge_for_ordinal_untimed(ULONG ordinal);
+
 static bridge_func_t bridge_for_ordinal(ULONG ordinal)
+{
+    if (io_trace_ms() > 0) {
+        switch (ordinal) {
+        case 187: return timed_bridge_NtClose;
+        case 190: return timed_bridge_NtCreateFile;
+        case 195: return timed_bridge_NtDeleteFile;
+        case 198: return timed_bridge_NtFlushBuffersFile;
+        case 202: return timed_bridge_NtOpenFile;
+        case 219: return timed_bridge_NtReadFile;
+        case 226: return timed_bridge_NtSetInformationFile;
+        case 236: return timed_bridge_NtWriteFile;
+        default: break;
+        }
+    }
+    return bridge_for_ordinal_untimed(ordinal);
+}
+
+static bridge_func_t bridge_for_ordinal_untimed(ULONG ordinal)
 {
     switch (ordinal) {
     /* Threading */
