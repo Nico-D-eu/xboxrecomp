@@ -12,8 +12,8 @@
 #include <string.h>
 #include "apu_xaudio2.h"
 
-/* The XAudio2 backend is Windows-only. On POSIX hosts apu_sdl2.c provides
- * the same xa2_* functions over SDL2. */
+/* The XAudio2 backend is Windows-only. On Linux all xa2_* functions are
+ * stubbed to report inactive; real audio output via SDL2 comes later. */
 #if defined(_WIN32)
 
 #define COBJMACROS
@@ -25,46 +25,16 @@
 
 #define XA2_SAMPLE_RATE   48000
 #define XA2_CHANNELS      2
-/* Device buffer size and count. Defaults 512 x 4 (10.7 ms each, 43 ms
- * worst case queued); RECOMP_AUDIO_BUF_SAMPLES and RECOMP_AUDIO_BUF_COUNT
- * override them at xa2_init, clamped to the static storage below. */
-#define XA2_BUF_SAMPLES_DEFAULT 512
-#define XA2_NUM_BUFS_DEFAULT    4
-#define XA2_BUF_SAMPLES_MIN     128
-#define XA2_BUF_SAMPLES_MAX     4096
-#define XA2_NUM_BUFS_MIN        2
-#define XA2_NUM_BUFS_MAX        8
-
-static int g_xa2_buf_samples = XA2_BUF_SAMPLES_DEFAULT;
-static int g_xa2_num_bufs    = XA2_NUM_BUFS_DEFAULT;
-#define XA2_BUF_SAMPLES g_xa2_buf_samples
-#define XA2_NUM_BUFS    g_xa2_num_bufs
-
-static int xa2_env_int(const char *name, int def, int lo, int hi)
-{
-    const char *e = getenv(name);
-    int v;
-    if (!e || !*e) return def;
-    v = atoi(e);
-    if (v < lo) v = lo;
-    if (v > hi) v = hi;
-    return v;
-}
+#define XA2_BUF_SAMPLES   1024   /* ~21ms per submission */
+/* Submissions are 256 samples (5.3 ms) now, one per 8 APU frames; 16 in the
+ * queue is 85 ms of slack against the frame thread's jitter. */
+#define XA2_NUM_BUFS      16
 
 static IXAudio2               *g_xa2 = NULL;
 static IXAudio2MasteringVoice *g_xa2_master = NULL;
 static IXAudio2SourceVoice    *g_xa2_source = NULL;
-/* One slot more than can be queued: with every buffer on the voice, the
- * next one is staged in a slot the voice does not hold. With only
- * XA2_NUM_BUFS slots the staging buffer was the oldest queued one, and
- * filling it overwrote audio the device had not played yet. */
-#define XA2_RING (XA2_NUM_BUFS + 1)
-static int16_t                 g_xa2_bufs[XA2_NUM_BUFS_MAX + 1][XA2_BUF_SAMPLES_MAX][2];
+static int16_t                 g_xa2_bufs[XA2_NUM_BUFS][XA2_BUF_SAMPLES][2];
 static int                     g_xa2_next_buf = 0;
-static int                     g_xa2_fill = 0;  /* samples staged in bufs[next_buf] */
-static unsigned  g_xa2_underruns;
-static int       g_xa2_dry;
-static ULONGLONG g_xa2_underrun_logged;
 static int                     g_xa2_initialized = 0;
 static int                     g_xa2_frames_written = 0;
 
@@ -75,12 +45,6 @@ int xa2_init(void)
     WAVEFORMATEX wfx = { 0 };
 
     if (g_xa2_initialized) return 1;
-
-    g_xa2_buf_samples = xa2_env_int("RECOMP_AUDIO_BUF_SAMPLES",
-                                    XA2_BUF_SAMPLES_DEFAULT,
-                                    XA2_BUF_SAMPLES_MIN, XA2_BUF_SAMPLES_MAX);
-    g_xa2_num_bufs = xa2_env_int("RECOMP_AUDIO_BUF_COUNT", XA2_NUM_BUFS_DEFAULT,
-                                 XA2_NUM_BUFS_MIN, XA2_NUM_BUFS_MAX);
 
     hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
@@ -100,6 +64,16 @@ int xa2_init(void)
     if (FAILED(hr)) {
         fprintf(stderr, "[XA2] CreateMasteringVoice failed: 0x%08lX\n", hr);
         goto fail;
+    }
+    /* RECOMP_AUDIO_VOLUME=<0..100>: the master volume, in percent. */
+    {
+        const char *e = getenv("RECOMP_AUDIO_VOLUME");
+        if (e && *e) {
+            int pct = atoi(e);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            IXAudio2MasteringVoice_SetVolume(g_xa2_master, (float)pct / 100.0f, 0);
+        }
     }
 
     wfx.wFormatTag      = WAVE_FORMAT_PCM;
@@ -123,14 +97,11 @@ int xa2_init(void)
     }
 
     g_xa2_next_buf = 0;
-    g_xa2_fill = 0;
-    g_xa2_dry = 0;
     g_xa2_initialized = 1;
     g_xa2_frames_written = 0;
 
-    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers, %.1f ms queued max)\n",
-            XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES,
-            1000.0 * XA2_NUM_BUFS * XA2_BUF_SAMPLES / XA2_SAMPLE_RATE);
+    fprintf(stderr, "[XA2] XAudio2 initialized (%d Hz stereo 16-bit, %d x %d-sample buffers)\n",
+            XA2_SAMPLE_RATE, XA2_NUM_BUFS, XA2_BUF_SAMPLES);
     return 1;
 
 fail:
@@ -167,48 +138,148 @@ int xa2_is_active(void)
     return g_xa2_initialized;
 }
 
-/* Hand mixed samples to XAudio2. Called from the APU frame thread with one
- * EP period (256 samples) at a time. Samples accumulate in the current device
- * buffer, which is submitted when full, so a call shorter than a buffer is
- * kept, not padded or dropped. Returns 1 if every sample was accepted; 0 if
- * the voice already had every buffer queued when one filled, in which case
- * that buffer is discarded (pacing by queue depth is what prevents it). */
+/* Submit a buffer of mixed samples to XAudio2.
+ * Called from APU frame thread. Returns 1 if buffer was submitted. */
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
     XAUDIO2_VOICE_STATE state;
     XAUDIO2_BUFFER xbuf;
-    int idx, n, ok = 1;
+    int idx;
+    int copy_samples;
     HRESULT hr;
 
     if (!g_xa2_initialized || !g_xa2_source) return 0;
 
-    while (num_samples > 0) {
-        idx = g_xa2_next_buf;
-        n = XA2_BUF_SAMPLES - g_xa2_fill;
-        if (n > num_samples) n = num_samples;
-        memcpy(g_xa2_bufs[idx][g_xa2_fill], samples,
-               n * XA2_CHANNELS * sizeof(int16_t));
-        g_xa2_fill += n;
-        samples += n * XA2_CHANNELS;
-        num_samples -= n;
-        if (g_xa2_fill < XA2_BUF_SAMPLES)
-            break;
+    IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    if ((int)state.BuffersQueued >= XA2_NUM_BUFS) return 0;
 
-        g_xa2_fill = 0;
-        IXAudio2SourceVoice_GetState(g_xa2_source, &state,
-                                     XAUDIO2_VOICE_NOSAMPLESPLAYED);
-        if ((int)state.BuffersQueued >= XA2_NUM_BUFS) { ok = 0; continue; }
+    idx = g_xa2_next_buf;
+    copy_samples = (num_samples > XA2_BUF_SAMPLES) ? XA2_BUF_SAMPLES : num_samples;
+    memcpy(g_xa2_bufs[idx], samples, copy_samples * XA2_CHANNELS * sizeof(int16_t));
 
-        memset(&xbuf, 0, sizeof(xbuf));
-        xbuf.AudioBytes = XA2_BUF_SAMPLES * XA2_CHANNELS * sizeof(int16_t);
-        xbuf.pAudioData = (const BYTE *)g_xa2_bufs[idx];
-        hr = IXAudio2SourceVoice_SubmitSourceBuffer(g_xa2_source, &xbuf, NULL);
-        if (FAILED(hr)) { ok = 0; continue; }
+    memset(&xbuf, 0, sizeof(xbuf));
+    xbuf.AudioBytes = copy_samples * XA2_CHANNELS * sizeof(int16_t);
+    xbuf.pAudioData = (const BYTE *)g_xa2_bufs[idx];
 
-        g_xa2_next_buf = (idx + 1) % XA2_RING;
-        g_xa2_frames_written++;
+    hr = IXAudio2SourceVoice_SubmitSourceBuffer(g_xa2_source, &xbuf, NULL);
+    if (FAILED(hr)) return 0;
+
+    g_xa2_next_buf = (idx + 1) % XA2_NUM_BUFS;
+    g_xa2_frames_written++;
+
+    /* RECOMP_AUDIO_WAV=<file>: the first 60 s of output as a 48 kHz stereo
+     * WAV, to listen to what a headless run played. */
+    {
+        static FILE *wav;
+        static int state = -1;
+        static uint32_t written;
+        if (state < 0) {
+            const char *path = getenv("RECOMP_AUDIO_WAV");
+            state = 0;
+            if (path && (wav = fopen(path, "wb")) != NULL) {
+                static const uint8_t hdr[44] = {
+                    'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ',
+                    16,0,0,0, 1,0, 2,0, 0x80,0xBB,0,0, 0x00,0xEE,0x02,0, 4,0, 16,0,
+                    'd','a','t','a', 0,0,0,0 };
+                fwrite(hdr, 1, sizeof hdr, wav);
+                state = 1;
+            }
+        }
+        static uint64_t skipped, skip = (uint64_t)-1;
+        if (skip == (uint64_t)-1) {
+            const char *e = getenv("RECOMP_AUDIO_WAV_SKIP");     /* seconds */
+            skip = e ? (uint64_t)atoi(e) * 48000u : 0;
+        }
+        if (state == 1 && skipped < skip) {
+            skipped += (uint64_t)copy_samples;
+        } else if (state == 1) {
+            uint32_t bytes = (uint32_t)copy_samples * XA2_CHANNELS * 2u;
+            fwrite(samples, 1, bytes, wav);
+            written += bytes;
+            if (written >= 48000u * 4u * 60u) {
+                uint32_t riff = 36 + written;
+                fseek(wav, 4, SEEK_SET);
+                fwrite(&riff, 4, 1, wav);
+                fseek(wav, 40, SEEK_SET);
+                fwrite(&written, 4, 1, wav);
+                fclose(wav);
+                state = 2;
+                fprintf(stderr, "  [AUDIO] 60 s of output written to %s\n",
+                        getenv("RECOMP_AUDIO_WAV"));
+            }
+        }
     }
-    return ok;
+
+    /* The stale-loop dropout: the music stops being fed and its stream voice
+     * keeps wrapping round the old data, so the output repeats exactly, 4 s
+     * apart, with silence where nothing was written (diag 2026-10-30,
+     * p17f_4, ab1B_6_1: 1 run in 10, never before the v0.16 sync). Hash
+     * each 100 ms of output and compare it with the block 4 s earlier;
+     * three non-silent matches in a row are no coincidence. Once a run, it
+     * says so and asks for a snapshot of every thread (g_xbox_snapshot_hook)
+     * while the feeder is still stuck. */
+    {
+        enum { BLOCK = 4800, LAG = 40, RING = 64 };
+        static uint32_t ring[RING], h = 2166136261u, frames;
+        static unsigned blocks, run, said;
+        static int nonzero;
+        int i, n = copy_samples * XA2_CHANNELS;
+        for (i = 0; i < n; i += XA2_CHANNELS) {
+            uint32_t v = (uint16_t)samples[i] | ((uint32_t)(uint16_t)samples[i + 1] << 16);
+            h = (h ^ v) * 16777619u;
+            nonzero |= v != 0;
+            if (++frames == BLOCK) {
+                uint32_t mine = nonzero ? (h | 1u) : 0;
+                if (blocks >= LAG && mine && ring[(blocks - LAG) % RING] == mine)
+                    run++;
+                else
+                    run = 0;
+                ring[blocks % RING] = mine;
+                blocks++;
+                frames = 0;
+                nonzero = 0;
+                h = 2166136261u;
+                if (run == 3 && !said) {
+                    extern void (*g_xbox_snapshot_hook)(const char *why);
+                    said = 1;
+                    fprintf(stderr, "  [AUDIO] the output repeats itself 4 s back"
+                            " (a stream voice replaying stale data) at %.1f s\n",
+                            blocks / 10.0);
+                    fflush(stderr);
+                    if (g_xbox_snapshot_hook)
+                        g_xbox_snapshot_hook("the output repeats 4 s back");
+                }
+            }
+        }
+    }
+
+    /* RECOMP_AUDIO_METER=1: the output's peak and how often it was non-silent,
+     * every ~5 s -- whether anything the title plays reaches the speakers,
+     * on a machine nobody is listening to. */
+    {
+        static int meter = -1;
+        static int peak;
+        static unsigned bufs, loud;
+        int i, p = 0;
+        if (meter < 0)
+            meter = getenv("RECOMP_AUDIO_METER") != NULL;
+        if (meter) {
+            for (i = 0; i < copy_samples * XA2_CHANNELS; i++) {
+                int v = samples[i] < 0 ? -samples[i] : samples[i];
+                if (v > p) p = v;
+            }
+            if (p > peak) peak = p;
+            if (p > 64) loud++;
+            if (++bufs >= 48000u * 5u / (unsigned)(copy_samples ? copy_samples : 1)) {
+                fprintf(stderr, "  [AUDIO] 5 s: peak %d, %u of %u buffers audible\n",
+                        peak, loud, bufs);
+                fflush(stderr);
+                peak = 0;
+                bufs = loud = 0;
+            }
+        }
+    }
+    return 1;
 }
 
 int xa2_get_buffer_size(void)
@@ -216,63 +287,28 @@ int xa2_get_buffer_size(void)
     return XA2_BUF_SAMPLES;
 }
 
-int xa2_get_buffer_count(void)
-{
-    return XA2_NUM_BUFS;
-}
-
-/* Samples handed over and not yet played: the buffers the voice still
- * holds plus what is staged in the next one. Also the underrun detector:
- * the voice running dry after audio has started is one underrun, counted
- * once per dry spell and reported at most once a second. A drain announced
- * by xa2_expect_drain (the frame thread pausing) is not one. */
-int xa2_queued_samples(void)
+int xa2_queued(void)
 {
     XAUDIO2_VOICE_STATE state;
-
-    if (!g_xa2_initialized || !g_xa2_source) return 0;
-    IXAudio2SourceVoice_GetState(g_xa2_source, &state,
-                                 XAUDIO2_VOICE_NOSAMPLESPLAYED);
-    if (state.BuffersQueued == 0 && g_xa2_frames_written > 0) {
-        if (!g_xa2_dry) {
-            ULONGLONG now = GetTickCount64();
-            g_xa2_dry = 1;
-            g_xa2_underruns++;
-            if (now - g_xa2_underrun_logged >= 1000) {
-                g_xa2_underrun_logged = now;
-                fprintf(stderr, "[XA2] underrun x%u\n", g_xa2_underruns);
-            }
-        }
-    } else {
-        g_xa2_dry = 0;
-    }
-    return (int)state.BuffersQueued * XA2_BUF_SAMPLES + g_xa2_fill;
-}
-
-/* Mark the coming dry spell as already seen; the first call that finds
- * buffers queued again clears it, so later dry spells count as before. */
-void xa2_expect_drain(void)
-{
-    g_xa2_dry = 1;
-}
-
-unsigned xa2_underruns(void)
-{
-    return g_xa2_underruns;
-}
-
-uint64_t xa2_samples_played(void)
-{
-    XAUDIO2_VOICE_STATE state;
-
-    if (!g_xa2_initialized || !g_xa2_source) return 0;
-    IXAudio2SourceVoice_GetState(g_xa2_source, &state, 0);
-    return state.SamplesPlayed;
+    if (!g_xa2_initialized || !g_xa2_source) return -1;
+    IXAudio2SourceVoice_GetState(g_xa2_source, &state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+    return (int)state.BuffersQueued;
 }
 
 #else /* !_WIN32: apu_sdl2.c implements the same contract over SDL2 */
 
-/* ISO C wants at least one declaration in a translation unit. */
-typedef int apu_xaudio2_posix_unused;
+/* The one call this fork's frame pacing adds (apu_core.c): the output queue
+ * in buffers, from SDL's count of queued samples. Stubs for the rest used to
+ * live here too and, being first in the archive, won over apu_sdl2.c, so a
+ * POSIX build had no audio and the APU never ran. */
+int xa2_queued_samples(void);
+
+int xa2_queued(void)
+{
+    int n = xa2_get_buffer_size();
+    if (!xa2_is_active() || n <= 0)
+        return -1;
+    return xa2_queued_samples() / n;
+}
 
 #endif /* _WIN32 */

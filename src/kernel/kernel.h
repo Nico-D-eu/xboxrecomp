@@ -141,6 +141,9 @@ enum {
 #ifndef STATUS_NOT_SUPPORTED
 #define STATUS_NOT_SUPPORTED            ((NTSTATUS)0xC00000BBL)
 #endif
+#ifndef STATUS_TOO_MANY_OPENED_FILES
+#define STATUS_TOO_MANY_OPENED_FILES    ((NTSTATUS)0xC000011FL)
+#endif
 #ifndef STATUS_INTERNAL_ERROR
 #define STATUS_INTERNAL_ERROR           ((NTSTATUS)0xC00000E5L)
 #endif
@@ -399,7 +402,23 @@ typedef VOID (__stdcall *PXBOX_SYSTEM_ROUTINE)(PVOID StartContext);
  * MmClaimGpuInstanceMemory reports GPU instance memory at its top. Shared so
  * the layout and the bridges cannot disagree about where it is. */
 #define XBOX_CONTIG_BASE 0x80000000u
-#define XBOX_CONTIG_SIZE (64u * 1024u * 1024u)
+
+/* Physical RAM for this run: 64 MB retail, or 128 MB like a debug kit
+ * (RECOMP_GUEST_RAM_MB=128, or xbox_SetTotalRam before xbox_MemoryLayoutInit).
+ * The window covers all of it, as on hardware; ordinary memory is [0,
+ * g_xbox_ram_top), the mapped range. Both default to 64 MB. */
+extern uint32_t g_xbox_contig_size;
+extern uint32_t g_xbox_ram_top;
+extern uint32_t g_xbox_phys_mask;   /* covers window + ordinary numbers */
+#define XBOX_CONTIG_SIZE g_xbox_contig_size
+
+/* Where MmGetPhysicalAddress puts ordinary (non-window) memory: right above
+ * the window (64-128 MB at retail size), so no physical number names two
+ * stores (kernel_memory.c, xbox_PhysSplit). The APU, NV2A executor and OHCI
+ * map it back. */
+#define XBOX_PHYS_LOWRAM_BASE XBOX_CONTIG_SIZE
+#define XBOX_PHYS_LOWRAM_END  (XBOX_PHYS_LOWRAM_BASE + g_xbox_ram_top)
+int xbox_PhysSplit(void);
 
 /* Default GPU instance size, used when a caller asks to claim everything. */
 #define XBOX_GPU_INSTANCE_DEFAULT (128u * 1024u)
@@ -569,6 +588,9 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
  * do not. */
 extern void (*g_xbox_path_hook)(const char *xbox_path);
 
+/* Optional: a replacement for the video overlay's picture, g_xbox_overlay_source. */
+#include "overlay_source.h"
+
 /*
  * Which tree a guest path lands in, from the same rule that translates it
  * (after the title's own drive links). Prints nothing and creates nothing,
@@ -717,6 +739,11 @@ NTSTATUS __stdcall xbox_NtSetInformationFile(
 NTSTATUS __stdcall xbox_NtQueryVolumeInformationFile(
     HANDLE FileHandle, PXBOX_IO_STATUS_BLOCK IoStatusBlock,
     PVOID FsInformation, ULONG Length, XBOX_FS_INFORMATION_CLASS FsInformationClass);
+
+/* The XBE header's init flags (offset 0x124). Their top two bits are the
+ * utility drive's cluster size, which a cache partition then reports.
+ * xbox_MemoryLayoutInit calls it; without the call it is 16 KB. */
+void xbox_file_set_init_flags(uint32_t init_flags);
 
 /* NtSetInformationFile(FileRenameInformation), with the guest's
  * FILE_RENAME_INFORMATION already unpacked: its FileName is a guest pointer,
@@ -1222,11 +1249,33 @@ NTSTATUS __stdcall xbox_ExSaveNonVolatileSetting(ULONG ValueIndex, ULONG Type, P
 #define XC_PARENTAL_CONTROL       XC_P_CONTROL_GAMES
 #define XC_PARENTAL_PASSWORD      XC_P_CONTROL_PASSWORD
 
-/* Video standard flags in XC_VIDEO */
-#define XC_VIDEO_FLAGS_WIDESCREEN   0x01
-#define XC_VIDEO_FLAGS_HDTV         0x02
-#define XC_VIDEO_FLAGS_PAL_I        0x04
-#define XC_VIDEO_FLAGS_LETTERBOX    0x10
+#define XC_FACTORY_AV_REGION      0x103
+
+/* Video flags in XC_VIDEO, as the EEPROM stores them: the upper 16 bits.
+ * XAPI's XGetVideoFlags returns (value >> 16) & 0x5F, so the same flags in the
+ * low bits read back as 0 -- no widescreen, no 480p, no HD. */
+#define XC_VIDEO_FLAGS_WIDESCREEN   0x00010000
+#define XC_VIDEO_FLAGS_HDTV_720p    0x00020000
+#define XC_VIDEO_FLAGS_HDTV_1080i   0x00040000
+#define XC_VIDEO_FLAGS_HDTV_480p    0x00080000
+#define XC_VIDEO_FLAGS_LETTERBOX    0x00100000
+#define XC_VIDEO_FLAGS_PAL_60Hz     0x00400000
+#define XC_VIDEO_FLAGS_60Hz         XC_VIDEO_FLAGS_PAL_60Hz  /* upstream's name */
+
+/* XC_FACTORY_AV_REGION: the video standard in bits 8-15 (XGetVideoStandard
+ * reads that byte), refresh flags above. */
+#define XC_AV_REGION_NTSC_M         0x00400100
+
+/* HalBootSMCVideoMode / XGetAVPack values (the SMC's AV pack code). XAPI
+ * clears the HD flags from XGetVideoFlags unless this is HDTV. Not the same
+ * numbering as the AV_PACK_* values AvSendTVEncoderOption uses. */
+#define XC_AV_PACK_SCART            0
+#define XC_AV_PACK_HDTV             1
+
+/* RECOMP_VIDEO_MODES (or RECOMP_VIDEO_WIDESCREEN / RECOMP_VIDEO_480P), parsed
+ * once (kernel_xbox.c): the XC_VIDEO flags to
+ * report, or -1 when the variable is unset and the old answers stand. */
+LONG xbox_VideoModesFlags(void);
 
 /* Unknown ordinals - stub */
 VOID    __stdcall xbox_Unknown_8(void);
@@ -1275,10 +1324,10 @@ uint32_t xbox_VblankCount(void);
 /* cpuid for lifted code (kernel_hal.c): the Xbox's Pentium III. Also declared
  * in templates/runtime/recomp_types.h for generated code. */
 void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4]);
-/* RECOMP_VBLANK's mode (kernel_bridge.c): off when unset; the tick v0.14.0
- * had when set; the 60 Hz schedule with the vblank-ack thread when it is
- * "paced" or paced_wanted (the gate or the flip hold is on). Pure,
- * for tests/vblank_ack. */
+/* RECOMP_VBLANK's mode (kernel_bridge.c): off when unset, empty or "0",
+ * even with paced_wanted; the 60 Hz schedule with the vblank-ack thread when
+ * it is "paced" or paced_wanted (the gate or the flip hold is on); otherwise
+ * the tick v0.14.0 had. Pure, for tests/vblank_ack. */
 enum { XBOX_VBLANK_OFF, XBOX_VBLANK_TICK, XBOX_VBLANK_PACED };
 int xbox_VblankMode(const char *env, int paced_wanted);
 
@@ -1312,6 +1361,23 @@ void xbox_VblankArmBits(volatile uint32_t *pcrtc_intr, volatile LONG *tick_busy,
  * PCRTC_INTR_0's vblank bit to the vblank-ack thread: it runs, and an ack
  * has come (or a vblank is being raised) within the last second. */
 int xbox_VblankAckHeld(void);
+
+/* The rate the host shows frames at, in Hz, for the flip pacers
+ * (nv2a_d3d11.c, nv2a_gl.c, xbox_PresentPace): RECOMP_FRAME_RATE. Unset, 60,
+ * the console's rate. "display": the monitor's refresh rate. "unlimited" or
+ * 0 (or RECOMP_FLIP_NOWAIT): no pacing, 0 returned. Otherwise 30 to 1000.
+ * The guest's own vblank stays at 60 Hz either way; a title that measures
+ * its frame time (Amped 2 does) then simply draws more frames. */
+int xbox_FrameRateHz(void);
+
+/* Wide and ultrawide (RECOMP_ASPECT): the width/height the picture is shown
+ * at, for a title that renders 16:9 with a projection made that wide (the
+ * project patches the title's camera; the presenters fit the frame to this
+ * shape instead of 16:9). "21:9", "32:9", "W:H" or a number; "window" (or
+ * "auto") is the window's own shape, window_aspect (presenters pass it every
+ * present; 0 asks for the last one). 0 when unset, or when the shape is 16:9
+ * or narrower: nothing changes then. */
+double xbox_AspectRatio(double window_aspect);
 
 #ifdef __cplusplus
 }

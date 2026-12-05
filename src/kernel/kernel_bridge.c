@@ -26,6 +26,11 @@
  */
 
 #include "kernel.h"
+void xbox_PinGuestThread(void);
+#if defined(_WIN32)
+#include <mmsystem.h>          /* timeBeginPeriod */
+#pragma comment(lib, "winmm.lib")
+#endif
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "xbox_memory_layout.h"
@@ -290,9 +295,12 @@ static void kernel_data_init(void)
      * this to convert ticks to time gets a division by zero if it is left 0. */
     BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_TIME_INCREMENT) = 0x2710;
 
-    /* HalBootSMCVideoMode (ordinal 356) - SMC video mode word from boot. 0 is
-     * "no video mode reported", which titles treat as auto-detect. */
-    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_BOOT_SMC_VIDEO) = 0;
+    /* HalBootSMCVideoMode (ordinal 356) - the SMC's AV pack code from boot,
+     * which XAPI's XGetAVPack returns as is. XGetVideoFlags drops every HD
+     * flag unless it is XC_AV_PACK_HDTV (1), so with RECOMP_VIDEO_MODES set it
+     * reports an HDTV pack; unset it stays 0 (SCART), as it always was. */
+    BRIDGE_MEM32(XBOX_KERNEL_DATA_BASE + KDATA_BOOT_SMC_VIDEO) =
+        xbox_VideoModesFlags() >= 0 ? XC_AV_PACK_HDTV : XC_AV_PACK_SCART;
 
     /* IdexChannelObject is a structure, not an opaque pointer. Guest file-close
      * code walks DeviceQueue.DeviceListHead at +0x28. Host-backed synchronous
@@ -371,10 +379,12 @@ static ULONG g_slot_ordinals[XBOX_KERNEL_THUNK_TABLE_SIZE];
 /* Calls per ordinal, for the ranking in the periodic summary. 378 counters
  * is smaller than one of the strings this file prints. */
 static unsigned long long g_ordinal_calls[XBOX_KERNEL_THUNK_TABLE_SIZE];
-/* 64-bit: a title that polls the clock through the kernel passes 2^31 calls
- * within minutes (X-Men Legends does). As a 32-bit int it wrapped negative,
- * "count <= log budget" turned true, and every kernel call then wrote two log
- * lines through the shared stderr lock -- the frame rate fell to ~1 FPS. */
+/* 64-bit: a 32-bit int wrapped negative after 2^31 calls (about half an
+ * hour of play in Amped 2; within minutes for a title that polls the clock
+ * through the kernel, as X-Men Legends does), passed the `<= budget` test
+ * again, and logged every kernel call from then on through the shared stderr
+ * lock -- 135 MB in ten minutes and a game slowed by its own log (~1 FPS in
+ * X-Men Legends). */
 static long long g_kernel_call_count = 0;
 
 /* How many kernel calls get logged before the log goes quiet.
@@ -449,6 +459,7 @@ static int g_thread_call_count = 0;
  * `ret` consumes, and runs. */
 /* Set on threads this bridge spawned; see PsTerminateSystemThread. */
 static RECOMP_TLS int g_is_spawned_thread = 0;
+static RECOMP_TLS int g_in_dpc;     /* kernel_run_dpc_at_dispatch is running */
 
 /* This thread's simulated stack, so both exits can give it back. Thread-local
  * for the obvious reason, and needed at all because the common exit is
@@ -723,6 +734,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      * for every thread, which is how two of them ended up inside _lock() each
      * holding the lock the other wanted. */
     g_is_spawned_thread = 1;
+    xbox_PinGuestThread();          /* one guest CPU: see xbox_memory_layout.c */
     g_esp = s->stack_top;
     g_thread_stack_top = s->stack_top;
     g_thread_obj_va = s->obj_va;
@@ -997,6 +1009,38 @@ static void bridge_NtClose(void)
     g_eax = 0; /* STATUS_SUCCESS */
 }
 
+/* RECOMP_CONTIG_TRACE: every contiguous allocation that succeeded, every
+ * pinned one and every free, with the guest address of the caller. Who owns
+ * which part of the window is otherwise invisible, and a render target and a
+ * driver's DMA block that land on each other fault far from either. */
+static int contig_trace(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("RECOMP_CONTIG_TRACE") != NULL;
+    return on;
+}
+
+static void contig_trace_line(const char *what, uint32_t size, uint32_t va)
+{
+    if (!contig_trace() || (!va && size > 0x100000u))
+        return;                  /* the sizing probe's failures are noise */
+    fprintf(stderr, "  [CONTIG] %s size=0x%X -> 0x%08X (caller 0x%08X)\n",
+            what, size, va, BRIDGE_MEM32(g_esp - 4));
+    fflush(stderr);
+}
+
+/* A new contiguous block gets the protection asked for. A title may make its
+ * own blocks read-only (MmSetAddressProtect), free them, and get the same
+ * pages back: MechAssault crashed zeroing a fresh buffer whose pages it had
+ * marked PAGE_READONLY before freeing them. The allocator makes the pages
+ * writable before it zeroes them; this applies the requested protection. */
+static void contig_protect(uint32_t xbox_va, uint32_t size, uint32_t prot)
+{
+    if (xbox_va && size)
+        xbox_MmSetAddressProtect(XBOX_TO_NATIVE(xbox_va), size, prot);
+}
+
 /* ── MmAllocateContiguousMemory (ordinal 165) ─────────────
  * PVOID MmAllocateContiguousMemory(ULONG NumberOfBytes)
  */
@@ -1009,6 +1053,9 @@ static void bridge_MmAllocateContiguousMemory(void)
      * is how a driver converts between the address it holds and the one it
      * hands the hardware. See xbox_ContiguousAlloc. */
     uint32_t xbox_va = xbox_ContiguousAlloc(size, 4096);
+    contig_trace_line("alloc", size, xbox_va);
+
+    contig_protect(xbox_va, size, 0x04);   /* PAGE_READWRITE */
 
     if (KERNEL_LOG_ON_HALF()) {
         fprintf(stderr, "  [KERNEL] MmAllocateContiguousMemory: size=%u → Xbox VA 0x%08X\n",
@@ -1075,8 +1122,6 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
     uint32_t prot = STACK_ARG(4);
     uint32_t xbox_va;
 
-    (void)prot;
-
     /*
      * A caller that constrains the range to exactly one allocation's worth is
      * demanding a specific physical address, not expressing a preference.
@@ -1088,12 +1133,15 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
      */
     if (low && high >= low && (high - low + 1) <= size + 0x1000) {
         xbox_va = XBOX_PHYSICAL_MIRROR_BASE + low;
+        contig_protect(xbox_va, size, 0x04);   /* writable for the zeroing */
 
         /* The console hands out zeroed pages here, and titles rely on it:
          * pool headers and free-list roots are assumed clear, so whatever the
          * backing view happened to contain shows up later as structures that
          * are "allocated" but full of garbage. */
         memset((void *)((uintptr_t)xbox_va + g_xbox_mem_offset), 0, size);
+        contig_trace_line("pinned", size, xbox_va);
+        contig_protect(xbox_va, size, prot);
         /* Keep the arena from handing the same pages to someone else. */
         xbox_ContiguousClaim(xbox_va, size);
 
@@ -1115,6 +1163,8 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
         return;
     }
     xbox_va = xbox_ContiguousAllocEx(size, align, low, high);
+    contig_trace_line("allocEx", size, xbox_va);
+    contig_protect(xbox_va, size, prot);
 
     /* A refusal is the title's problem only if it says who asked: the guest
      * return address and the stack above it (the XDK wrapper's callers). */
@@ -1146,8 +1196,13 @@ static void bridge_MmAllocateContiguousMemoryEx(void)
 static void bridge_MmFreeContiguousMemory(void)
 {
     uint32_t addr = STACK_ARG(0);
-    /* Contiguous blocks come from their own arena, not the heap: passing
-     * them to xbox_HeapFree found nothing, so none ever came back. */
+
+    /* Contiguous blocks come from their own arena, not the heap. Handing them
+     * to xbox_HeapFree was silently a no-op, so a title that sizes its pools
+     * by allocate-then-free lost everything it probed. Anything the arena does
+     * not own (and older callers that did get heap memory) still goes to the
+     * heap, which ignores addresses it did not hand out. */
+    contig_trace_line("free", 0, addr);
     if (!xbox_ContiguousFree(addr))
         xbox_HeapFree(addr);
     g_eax = 0;
@@ -1157,6 +1212,43 @@ static void bridge_MmFreeContiguousMemory(void)
  * NTSTATUS NtAllocateVirtualMemory(PVOID *BaseAddress, ULONG ZeroBits,
  *     PULONG AllocationSize, ULONG AllocationType, ULONG Protect)
  */
+/* The regions NtAllocateVirtualMemory handed out, so NtFreeVirtualMemory
+ * releases only those. Every allocator here shares one heap; on the console
+ * a stale or repeated NtFreeVirtualMemory fails, while here it found
+ * whatever block now sits at that address -- a sound buffer, say -- and
+ * freed it under its owner, whose data the next allocation then overwrote.
+ * Amped 2's audio turned to noise a couple of minutes into play that way. */
+#define VM_REGIONS_MAX 4096
+static uint32_t g_vm_regions[VM_REGIONS_MAX];
+static int g_vm_region_count;
+static volatile LONG g_vm_lock;
+
+static void vm_region_add(uint32_t va)
+{
+    while (InterlockedCompareExchange(&g_vm_lock, 1, 0) != 0)
+        Sleep(0);
+    if (g_vm_region_count < VM_REGIONS_MAX)
+        g_vm_regions[g_vm_region_count++] = va;
+    InterlockedExchange(&g_vm_lock, 0);
+}
+
+/* 1 if va was one of NtAllocateVirtualMemory's regions (and forget it). */
+static int vm_region_take(uint32_t va)
+{
+    int i, found = 0;
+    while (InterlockedCompareExchange(&g_vm_lock, 1, 0) != 0)
+        Sleep(0);
+    for (i = 0; i < g_vm_region_count; i++) {
+        if (g_vm_regions[i] == va) {
+            g_vm_regions[i] = g_vm_regions[--g_vm_region_count];
+            found = 1;
+            break;
+        }
+    }
+    InterlockedExchange(&g_vm_lock, 0);
+    return found;
+}
+
 static void bridge_NtAllocateVirtualMemory(void)
 {
     uint32_t base_ptr = STACK_ARG(0);  /* PVOID* in Xbox VA */
@@ -1285,7 +1377,11 @@ static void bridge_NtAllocateVirtualMemory(void)
      * two. This clamp is enough for a title that reserves generously and
      * commits little, and it fails loudly and later rather than silently and
      * at startup if one does not. */
-    uint32_t xbox_va = xbox_HeapAlloc(size, 4096);
+    /* A kernel-chosen address is 64 KB-aligned, as on the console. Unreal
+     * Engine 2's FMallocXbox indexes its pools by address bits 16-23; a pool
+     * on a 4 KB boundary straddles two slots and frees hit the wrong pool. */
+    uint32_t va_align = base_hint ? 4096u : 0x10000u;
+    uint32_t xbox_va = xbox_HeapAlloc(size, va_align);
     if (!xbox_va && (alloc_type & 0x2000) && !(alloc_type & 0x1000)) {
         /* A pure reservation too big for the heap. Take it from the mapped
          * space above RAM, where it costs no heap and the pages are distinct.
@@ -1298,7 +1394,7 @@ static void bridge_NtAllocateVirtualMemory(void)
          * live heap. Granting the full range is both more honest and less
          * damaging. Returns 0 unless the title asked for a mapping larger than
          * RAM, so nothing changes for titles that did not. */
-        xbox_va = xbox_ReserveAlloc(size, 4096);
+        xbox_va = xbox_ReserveAlloc(size, va_align);
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u"
                             " granted at 0x%08X above RAM\n", size, xbox_va);
@@ -1309,7 +1405,7 @@ static void bridge_NtAllocateVirtualMemory(void)
         uint32_t want = size;
         while (want > 0x10000 && !xbox_va) {
             want /= 2;
-            xbox_va = xbox_HeapAlloc(want, 4096);
+            xbox_va = xbox_HeapAlloc(want, va_align);
         }
         if (xbox_va) {
             fprintf(stderr, "  [KERNEL] NtAllocateVirtualMemory: reserve of %u "
@@ -1327,6 +1423,7 @@ static void bridge_NtAllocateVirtualMemory(void)
     /* Write back the allocated address and actual size */
     if (base_ptr) BRIDGE_MEM32(base_ptr) = xbox_va;
     if (size_ptr) BRIDGE_MEM32(size_ptr) = size;
+    vm_region_add(xbox_va);
 
     g_eax = 0; /* STATUS_SUCCESS */
 }
@@ -1405,8 +1502,8 @@ static void bridge_NtQueryVirtualMemory(void)
     BRIDGE_MEM32(info_va + 0x14) = 0x04;               /* Protect */
     BRIDGE_MEM32(info_va + 0x18) = 0x20000;            /* MEM_PRIVATE */
 
-    if (page_base >= g_xbox_code_lo && page_base < XBOX_TOTAL_RAM) {
-        BRIDGE_MEM32(info_va + 0x0C) = XBOX_TOTAL_RAM - page_base; /* RegionSize */
+    if (page_base >= g_xbox_code_lo && page_base < g_xbox_ram_top) {
+        BRIDGE_MEM32(info_va + 0x0C) = g_xbox_ram_top - page_base; /* RegionSize */
         BRIDGE_MEM32(info_va + 0x10) = 0x1000;         /* MEM_COMMIT */
     } else {
         /* Free to the next boundary, not one page. A caller enumerating free
@@ -1445,7 +1542,9 @@ static void bridge_NtQueryVirtualMemory(void)
     g_eax = 0;                                          /* STATUS_SUCCESS */
 }
 
-/* NtFreeVirtualMemory without RECOMP_HEAP_RECLAIM, answered in guest terms.
+/* NtFreeVirtualMemory answered in guest terms: upstream's fallback, reached
+ * here only under RECOMP_HEAP_RECLAIM (upstream reached it without; the
+ * default is ours, the region table below).
  *
  * Both pointer arguments are guest addresses of guest values: *BaseAddress is
  * a 32-bit guest VA and *FreeSize a 32-bit byte count. Handing
@@ -1571,12 +1670,27 @@ static void bridge_free_guest_pages(uint32_t base_ptr, uint32_t size_ptr,
     }
 }
 
+/* NtFreeVirtualMemory(PVOID *BaseAddress, SIZE_T *RegionSize, ULONG FreeType)
+ *
+ * The memory came from bridge_NtAllocateVirtualMemory, so it is a guest heap
+ * block (or a reservation above RAM, which costs nothing to keep). This used
+ * to hand the guest's pointer-to-address to the host's VirtualFree through
+ * xbox_NtFreeVirtualMemory, which read it as a 64-bit native pointer and
+ * failed every time, so nothing allocated this way was ever released. Amped 2
+ * allocates its level pools so (6 MB, 4.5 MB, 2.7 MB, ...): leaving a level
+ * kept them, and the next level load ran the 48 MB heap out and crashed.
+ *
+ * MEM_RELEASE (0x8000) frees the block; MEM_DECOMMIT (0x4000) keeps it --
+ * the heap commits everything, and a commit later is a no-op on it. */
 static void bridge_NtFreeVirtualMemory(void)
 {
     uint32_t base_ptr = STACK_ARG(0);
     uint32_t size_ptr = STACK_ARG(1);
     uint32_t free_type = STACK_ARG(2);
+    uint32_t base;
 
+    /* RECOMP_EXT_VMA: regions the guest_vmem tracker handed out are its own
+     * to free (they never went through vm_region_add). Off, it claims none. */
     if (base_ptr && size_ptr) {
         uint32_t vm_base = BRIDGE_MEM32(base_ptr);
         uint32_t vm_size = BRIDGE_MEM32(size_ptr);
@@ -1592,11 +1706,11 @@ static void bridge_NtFreeVirtualMemory(void)
         }
     }
 
-    /* Memory NtAllocateVirtualMemory took from the guest heap. The call below
-     * reads the 32-bit guest slots as host pointers and hands them to
-     * VirtualFree, which fails, so none of it ever came back. Under
-     * RECOMP_HEAP_RECLAIM a release returns the block to the heap and a
-     * decommit zeroes the pages it names, since heap memory stays committed. */
+    /* RECOMP_HEAP_RECLAIM (opt-in): upstream's answer. A release returns the
+     * block to the heap and a decommit zeroes the pages it names, since heap
+     * memory stays committed; anything else is answered in guest terms by
+     * bridge_free_guest_pages. Without it, the default below (the region
+     * table and the deferred free) is what Amped 2 plays on. */
     if (xbox_HeapReclaimEnabled() && base_ptr && size_ptr) {
         uint32_t vm_base = BRIDGE_MEM32(base_ptr);
         uint32_t left = xbox_HeapBlockSize(vm_base);
@@ -1607,6 +1721,7 @@ static void bridge_NtFreeVirtualMemory(void)
                     g_eax = BRIDGE_FREE_VM_NOT_AT_BASE;
                     return;
                 }
+                vm_region_take(vm_base);           /* keep the table honest */
                 xbox_HeapFree(vm_base);
                 /* NT writes back what it released: the base and the size. */
                 BRIDGE_MEM32(size_ptr) = left;
@@ -1632,9 +1747,32 @@ static void bridge_NtFreeVirtualMemory(void)
             g_eax = 0;
             return;
         }
+        bridge_free_guest_pages(base_ptr, size_ptr, free_type);
+        return;
     }
 
-    bridge_free_guest_pages(base_ptr, size_ptr, free_type);
+    if (!base_ptr || !(base = BRIDGE_MEM32(base_ptr))) {
+        g_eax = 0xC000000Du;                  /* STATUS_INVALID_PARAMETER */
+        return;
+    }
+    if (free_type & 0x8000u) {
+        uint32_t size;
+        if (!vm_region_take(base)) {
+            static unsigned said;
+            if (said++ < 8)
+                fprintf(stderr, "  [KERNEL] NtFreeVirtualMemory(0x%08X): not a region"
+                        " NtAllocateVirtualMemory handed out; refused\n", base);
+            g_eax = 0xC00000A0u;              /* STATUS_MEMORY_NOT_ALLOCATED */
+            return;
+        }
+        size = xbox_HeapBlockSize(base);
+        if (size && !getenv("RECOMP_NTFREE_KEEP"))
+            xbox_HeapFreeDeferred(base);
+        BRIDGE_MEM32(base_ptr) = 0;
+        if (size_ptr)
+            BRIDGE_MEM32(size_ptr) = size;
+    }
+    g_eax = 0;                                /* STATUS_SUCCESS */
 }
 
 /* ── ExAllocatePool / ExAllocatePoolWithTag (ordinals 15, 16) ─
@@ -1801,9 +1939,13 @@ static void bridge_HalReturnToFirmware(void)
         uint32_t i;
 
         fprintf(stderr, "  [KERNEL] exit requested, guest esp=0x%08X:\n", g_esp);
-        for (i = 0; i < 200; i++) {
+        /* 1024 dwords, not 200: XLaunchNewImage builds its launch-data page
+         * on the stack, and on Amped 2 that alone put the title's own launch
+         * call at dword 197 -- everything that decided to leave was below the
+         * cut. */
+        for (i = 0; i < 1024; i++) {
             uint32_t a = g_esp + i * 4;
-            if (a < 0x00010000u || a >= 0x04000000u) break;
+            if (a < 0x00010000u || a >= g_xbox_ram_top) break;
             fprintf(stderr, "    GS %08X %08X\n", a,
                     *(const uint32_t *)(mem + a));
         }
@@ -2002,6 +2144,11 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
     return h;
 }
 
+static HANDLE ke_dispatcher_handle(uint32_t va);   /* defined after bridge_resolve_handle */
+static int  ke_is_event_header(uint32_t va);
+static void ke_event_before_wait(uint32_t va, HANDLE h);
+static void ke_event_after_wait(uint32_t va);
+
 /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
 static void bridge_KeSetEvent(void)
 {
@@ -2013,7 +2160,9 @@ static void bridge_KeSetEvent(void)
     (void)increment;
     (void)wait;
 
-    {   /* An event the title built itself (see ke_guest_event). */
+    {   /* An event the title built itself (see ke_guest_event), only with
+         * RECOMP_TITLE_KEVENTS=1; otherwise NULL and ke_dispatcher_handle's
+         * shadow (the default) takes it. */
         int type;
         HANDLE ge = ke_guest_event(guest_va, &type);
         if (ge) {
@@ -2023,12 +2172,17 @@ static void bridge_KeSetEvent(void)
             return;
         }
     }
-    h = ke_shadow_lookup(guest_va);
-    if (!h)
-        h = bridge_resolve_handle(guest_va);
+    h = ke_dispatcher_handle(guest_va);
     if (!h)
         h = XBOX_TO_NATIVE(guest_va);
-    if (h)
+    if (ke_is_event_header(guest_va)) {
+        /* KeSetEvent returns the previous state. */
+        uint32_t prev = BRIDGE_MEM32(guest_va + 4);
+        BRIDGE_MEM32(guest_va + 4) = 1;
+        if (h)
+            SetEvent(h);
+        g_eax = prev;
+    } else if (h)
         g_eax = (uint32_t)SetEvent(h);
     else
         g_eax = 0;
@@ -2044,9 +2198,11 @@ static void bridge_KeWaitForSingleObject(void)
     uint32_t timeout_ptr = STACK_ARG(4);
     HANDLE h;
 
-    {   /* An event the title built itself (see ke_guest_event). Its
-         * SignalState in guest memory is the truth -- XDK code resets it by
-         * writing 0 there -- so bring the host event in line first. */
+    {   /* An event the title built itself (see ke_guest_event), only with
+         * RECOMP_TITLE_KEVENTS=1. Its SignalState in guest memory is the
+         * truth -- XDK code resets it by writing 0 there -- so bring the host
+         * event in line first. Off, ke_dispatcher_handle below (the default)
+         * makes the shadow and ke_event_before_wait keeps it in step. */
         int type;
         HANDLE ge = ke_guest_event_prepare(object, &type);
         if (ge) {
@@ -2059,15 +2215,16 @@ static void bridge_KeWaitForSingleObject(void)
         }
     }
 
-    h = ke_shadow_lookup(object);
-    if (!h)
-        h = bridge_resolve_handle(object);
+    h = ke_dispatcher_handle(object);
     if (!h)
         h = XBOX_TO_NATIVE(object);
 
+    ke_event_before_wait(object, h);
     g_eax = (uint32_t)xbox_KeWaitForSingleObject(
         h, wait_reason, wait_mode,
         (BOOLEAN)alertable, XBOX_TO_NATIVE(timeout_ptr));
+    if (g_eax == 0)                               /* STATUS_WAIT_0 */
+        ke_event_after_wait(object);
 }
 
 /* ── NtWaitForSingleObject (ordinal 233) ─────────────────── */
@@ -2528,6 +2685,23 @@ static void bridge_HalReadSMCTrayState(void)
  *
  * Returns 1 if the routine was found and called.
  */
+extern RECOMP_TLS uint32_t g_xbox_current_dpc;
+
+/* Whether a DPC and an ISR run at their own IRQL (xbox_IrqlEnterInterrupt:
+ * DISPATCH_LEVEL for a DPC, the device level for an ISR, published at
+ * fs:[0x24]). Upstream does it always; here only with the one-CPU gate
+ * (RECOMP_DISPATCH_GATE=1), the scheme it belongs to. By default a DPC runs
+ * as Amped 2 was verified with: the timer thread holds the dispatch lock
+ * for it (kernel_run_dpc_at_dispatch) and its IRQL stays PASSIVE, so a raise
+ * inside it, or an XDK lock that reads fs:[0x24], behaves as it always has
+ * (see xbox_DispatchLockSuspend: XACT's DPC entering a DirectSound critical
+ * section). Going through irql_track would also make every DPC and ISR take
+ * the dispatch lock with a 250 ms timeout and count as a raise. */
+static int kernel_irql_brackets(void)
+{
+    return xbox_DispatchGateOn();
+}
+
 static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
 {
     uint32_t routine, context;
@@ -2552,19 +2726,58 @@ static int kernel_run_dpc(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
     BRIDGE_MEM32(dpc_va + 20) = arg1;
     BRIDGE_MEM32(dpc_va + 24) = arg2;
 
+    /* RECOMP_DPC_TRACE: each distinct deferred routine once, with its
+     * context, and the guest esp it starts from -- a DPC that faults deep in
+     * title code shows none of this in the crash's stack scan, because the
+     * runtime's dummy return address is 0. */
+    {
+        static int trace = -1;
+        static uint32_t seen[64];
+        static int nseen;
+        int k, fresh = 1;
+        if (trace < 0)
+            trace = getenv("RECOMP_DPC_TRACE") != NULL;
+        if (trace) {
+            for (k = 0; k < nseen; k++)
+                if (seen[k] == routine) fresh = 0;
+            if (fresh && nseen < 64) {
+                seen[nseen++] = routine;
+                fprintf(stderr, "  [DPC] routine 0x%08X dpc 0x%08X ctx 0x%08X"
+                        " args %08X %08X esp 0x%08X\n", routine, dpc_va,
+                        context, arg1, arg2, g_esp);
+                fflush(stderr);
+            }
+        }
+    }
+
     {
         CallbackRegs saved;
+        uint32_t outer = g_xbox_current_dpc;
         callback_regs_save(&saved);
         g_esp -= 4; BRIDGE_MEM32(g_esp) = arg2;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = arg1;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = dpc_va;
         g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-        { int _irql = xbox_IrqlEnterInterrupt(2); fn(); xbox_IrqlLeaveInterrupt(_irql); }
+        g_xbox_current_dpc = routine;
+        if (kernel_irql_brackets()) {
+            int _irql = xbox_IrqlEnterInterrupt(2);
+            fn();
+            xbox_IrqlLeaveInterrupt(_irql);
+        } else {
+            fn();
+        }
+        g_xbox_current_dpc = outer;
         callback_regs_restore(&saved, 0);
     }
     return 1;
 }
+
+/* The deferred routine this host thread is running, 0 outside one. A fault
+ * inside a DPC shows no trace of it in the guest stack scan -- the dummy
+ * return address the runtime pushes is 0 -- so the crash handler reads this
+ * instead. */
+RECOMP_TLS uint32_t g_xbox_current_dpc;
 
 /* -- KeSynchronizeExecution (ordinal 153) ------------------
  * BOOLEAN KeSynchronizeExecution(PKINTERRUPT Interrupt,
@@ -2611,11 +2824,21 @@ static void bridge_KeSynchronizeExecution(void)
     /* The routine is the title's code on its own thread, so it holds the
      * guest CPU too (kernel_guest_cpu.c), taken after the gate: the order
      * everywhere is gate, then CPU, never the reverse. */
+    /* By default (no gate) it is the dispatch lock instead, taken where the
+     * gate would be: synchronised with the ISRs, which run under the
+     * dispatch lock. With the gate on, the lock is off unless asked for
+     * (dispatch_lock_level, kernel_hal.c). */
     xbox_DispatchGateEnter();
     {
+        extern int  xbox_DispatchLockAcquire(unsigned timeout_ms);
+        extern void xbox_DispatchLockRelease(void);
+        extern int  xbox_DispatchLockEnabled(void);
+        int got = xbox_DispatchLockEnabled() && xbox_DispatchLockAcquire(250);
         int took = xbox_GuestCpuEnterCallback();
         fn();
         xbox_GuestCpuLeaveCallback(took);
+        if (got)
+            xbox_DispatchLockRelease();
     }
     xbox_DispatchGateLeave();
     /* g_eax is whatever the routine returned, which is this call's result. */
@@ -2654,6 +2877,14 @@ typedef struct { uint32_t dpc, arg1, arg2; } PendingDpc;
 static PendingDpc g_dpc_queue[XBOX_MAX_PENDING_DPC];
 static volatile LONG g_dpc_head, g_dpc_tail;
 
+/* More than one thread queues DPCs: the OHCI model raises the USB interrupt
+ * on its own thread and the timer thread raises the APU's, and both ISRs
+ * queue here. Unlocked, two inserts at once took the same slot and one DPC
+ * was lost. Losing the USB one leaves the controller's interrupts masked
+ * for good (its ISR masks them and the DPC re-enables them), so the pad
+ * went silent -- in Amped 2 as soon as the audio got busy, at level load.
+ * (Both sides locked it; this is upstream's lock, a critical section, where
+ * ours was an SRW lock: the same exclusion.) */
 /* The queue is fed from several host threads at once -- the USB and APU
  * controller threads raise interrupts whose ISRs queue DPCs, and the title
  * queues its own -- and was an unlocked ring: two inserts could take the same
@@ -2724,14 +2955,23 @@ static void bridge_KeInsertQueueDpc(void)
     g_eax = (uint32_t)xbox_DpcQueue(STACK_ARG(0), STACK_ARG(1), STACK_ARG(2));
 }
 
-/* Cancel a queued DPC: take it out of the queue if it is still there. */
+/* Cancel a queued DPC: take it out of the queue if it is still there.
+ * RECOMP_DPC_REMOVE=0: the stub this replaced (FALSE, nothing cancelled),
+ * for A/B runs -- on the console a DPC runs as soon as the IRQL drops, while
+ * here it waits for the timer thread's next pass, so a cancel can catch one
+ * the console would already have run. The first few cancels are logged. */
 static void bridge_KeRemoveQueueDpc(void)
 {
     uint32_t dpc = STACK_ARG(0);
     LONG i;
+    static int on = -1;
 
     g_eax = 0;
-    if (!dpc)
+    if (on < 0) {
+        const char *e = getenv("RECOMP_DPC_REMOVE");
+        on = !(e && *e == '0');
+    }
+    if (!dpc || !on)
         return;
     dpc_lock();
     if (BRIDGE_MEM8(dpc + 2)) {
@@ -2742,6 +2982,15 @@ static void bridge_KeRemoveQueueDpc(void)
         g_eax = 1;
     }
     LeaveCriticalSection(&g_dpc_lock);
+    if (g_eax) {
+        static volatile LONG said;
+        if (InterlockedIncrement(&said) <= 4) {
+            fprintf(stderr, "  [DPC] KeRemoveQueueDpc cancelled dpc 0x%08X"
+                    " (routine 0x%08X) for guest 0x%08X\n", dpc,
+                    BRIDGE_MEM32(dpc + 12), g_xbox_kernel_caller);
+            fflush(stderr);
+        }
+    }
 }
 
 /* Call a connected interrupt service routine.
@@ -2776,7 +3025,15 @@ static int kernel_call_isr(uint32_t vector)
     g_esp -= 4; BRIDGE_MEM32(g_esp) = context;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = kint;
     g_esp -= 4; BRIDGE_MEM32(g_esp) = 0;
-    { int _irql = xbox_IrqlEnterInterrupt(16); fn(); xbox_IrqlLeaveInterrupt(_irql); }
+    /* At the device IRQL with the gate on (upstream); by default at the
+     * thread's own, as Amped 2 runs (see kernel_irql_brackets). */
+    if (kernel_irql_brackets()) {
+        int _irql = xbox_IrqlEnterInterrupt(16);
+        fn();
+        xbox_IrqlLeaveInterrupt(_irql);
+    } else {
+        fn();
+    }
     return (int)(g_eax & 1u);
 }
 
@@ -2807,6 +3064,39 @@ static int kernel_call_isr(uint32_t vector)
 #define NV2A_PCRTC_INTR_VBLANK (1u << 0)
 #define NV2A_PCRTC_INTR_EN_0   0x00600140u
 #define NV2A_VECTOR            3u
+
+/* Vblanks so far: the one vblank count (xbox_VblankCount reads it too).
+ * The pushbuffer executor completes a flip on the next one, as the CRTC
+ * does, which is what paces a title that presents with interval one:
+ * without it the flip landed instantly and a fast renderer ran the title's
+ * frame loop at whatever rate it could draw. Bumped by whichever vblank
+ * source runs: ours (kernel_vblank_tick, the default timer loop) or
+ * upstream's 60 Hz schedule (kernel_vblank_count, the paced loop). */
+volatile LONG g_xbox_vblank_count;
+
+/* The APU's interrupt line and the hook that folds its pending events into
+ * it; src/apu sets both when it starts, so the kernel needs no APU. */
+volatile long g_xbox_apu_irq_line;
+
+/* Wakes the timer thread before its millisecond is up. A device model calls
+ * it when its interrupt line goes high, so the ISR and DPC run now rather
+ * than on the next pass. It matters for the APU: DirectSound traps the front
+ * end on every idle voice still in a list and releases it from its DPC, and
+ * the VP produces nothing in between. Released a pass later (1-2 ms), one
+ * such voice per frame held the APU to a third of real time -- 500 of 1500
+ * frames a second, sound breaking up and the game lagging behind it.
+ * The paced loop (upstream's) sleeps on the host timer instead, so this
+ * wakes that too. */
+static HANDLE g_timer_wake;
+
+void xbox_KernelWakeInterrupts(void)
+{
+    if (g_timer_wake)
+        SetEvent(g_timer_wake);
+    else
+        xbox_HostTimerWake();
+}
+void (*volatile g_xbox_apu_irq_poll)(void);
 
 /* Milliseconds on the performance counter, for the vblank schedule, the
  * kernel timers and the vblank ack wait. GetTickCount64 is not good enough
@@ -3006,7 +3296,10 @@ static void kernel_vblank_arm(int raised)
 }
 
 
-/* RECOMP_VBLANK: unset, no vblanks. Set, the tick v0.14.0 had: a vblank
+/* RECOMP_VBLANK: unset, empty or 0, no vblanks: 0 is off as it is for
+ * RECOMP_FLIP_PACING and RECOMP_DISPATCH_GATE, so an A/B run's
+ * RECOMP_VBLANK=0 does not quietly get the 60 Hz schedule a title's other
+ * switches ask for. Any other value, the tick v0.14.0 had: a vblank
  * at most every 16 ms on GetTickCount64, checked on the timer thread's
  * 10 ms Sleep (about 50 Hz), raised with no regard for the enable registers
  * and acked by the nv2a-ack thread's passes. RECOMP_VBLANK=paced, or the
@@ -3020,7 +3313,7 @@ static void kernel_vblank_arm(int raised)
  * before. */
 int xbox_VblankMode(const char *env, int paced_wanted)
 {
-    if (!env)
+    if (!env || !*env || !strcmp(env, "0"))
         return XBOX_VBLANK_OFF;
     if (paced_wanted || !strcmp(env, "paced"))
         return XBOX_VBLANK_PACED;
@@ -3040,13 +3333,15 @@ static int kernel_vblank_mode(void)
     return (int)mode;
 }
 
-/* The one vblank count. The tick increments it directly, the 60 Hz
- * schedule through kernel_vblank_count; only one of the two ever runs. */
-static volatile LONG g_vblank_total;
-
+/* The one vblank count, g_xbox_vblank_count (above). Our tick
+ * (kernel_vblank_tick, the default loop) increments it directly, upstream's
+ * 60 Hz schedule through kernel_vblank_count; only one of the two ever runs.
+ * Upstream kept its own g_vblank_total here; one counter means the field
+ * pin, AvSendTVEncoderOption's field, the executor's flip and the flip hold
+ * all read the same vblanks whichever loop runs. */
 uint32_t xbox_VblankCount(void)
 {
-    return (uint32_t)g_vblank_total;
+    return (uint32_t)g_xbox_vblank_count;
 }
 
 /* Count one vblank, and once per 600 print a line that
@@ -3060,7 +3355,7 @@ static void kernel_vblank_count(long long now)
     static double gap_min = 1e9, gap_max;
     LARGE_INTEGER q;
 
-    InterlockedIncrement(&g_vblank_total);
+    InterlockedIncrement(&g_xbox_vblank_count);
     if (!qf.QuadPart)
         QueryPerformanceFrequency(&qf);
     QueryPerformanceCounter(&q);
@@ -3259,36 +3554,51 @@ static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
     return 1;
 }
 
-/* RECOMP_VBLANK without the 60 Hz schedule: v0.14.0's tick, unchanged. On
- * the timer thread's plain 10 ms loop, so about every 20 ms. */
+/* RECOMP_VBLANK on the default (our) timer loop: a 60 Hz schedule on the
+ * performance counter, raised with the ack marker that our nv2a-ack watch
+ * (xbox_Nv2aVblankRaised) holds pending until the title acknowledges. This
+ * replaces upstream's v0.14.0 tick (GetTickCount64 + 16 ms on a 10 ms Sleep,
+ * about 50 Hz); upstream's 60 Hz schedule above runs instead on the paced
+ * loop (RECOMP_VBLANK=paced, RECOMP_DISPATCH_GATE=1 or RECOMP_FLIP_PACING). */
 static void kernel_vblank_tick(void)
 {
-    static long long next_ms, last_ms;
-    long long now;
+    static int enabled = -1;
+    static LARGE_INTEGER freq, next;
+    LARGE_INTEGER now;
 
-    if (kernel_vblank_mode() != XBOX_VBLANK_TICK)
+    if (enabled < 0)   /* unset, empty or "0" is off, as in xbox_VblankMode */
+        enabled = xbox_VblankMode(getenv("RECOMP_VBLANK"), 0) != XBOX_VBLANK_OFF;
+    if (!enabled)
         return;
 
-    now = (long long)GetTickCount64();
-    if (now < next_ms)
-        return;
-    next_ms = now + 16;                       /* ~60 Hz */
-    /* The rate it really runs at (the 10 ms Sleep makes it nearer 50 Hz),
-     * in the same words as the 60 Hz schedule's line. Only a log line. */
-    if (!last_ms)
-        last_ms = now;              /* so the first line spans 599 vblanks */
-    if (InterlockedIncrement(&g_vblank_total) % 600 == 0) {
-        fprintf(stderr, "  [NV2A] vblank %ld (tick): last 600 in %lld ms\n",
-                (long)g_vblank_total, now - last_ms);
-        fflush(stderr);
-        last_ms = now;
+    /* A 60 Hz schedule on the performance counter. GetTickCount's 16 ms
+     * granularity made "every 16 ms" come out as every 16 or every 31, so
+     * the frame clock ran somewhere between 32 and 60 Hz. */
+    QueryPerformanceCounter(&now);
+    if (!freq.QuadPart) {
+        QueryPerformanceFrequency(&freq);
+        next = now;
     }
+    if (now.QuadPart < next.QuadPart)
+        return;
+    next.QuadPart += freq.QuadPart / 60;
+    if (now.QuadPart - next.QuadPart > freq.QuadPart / 10)
+        next.QuadPart = now.QuadPart + freq.QuadPart / 60;   /* fell behind: resync */
+    InterlockedIncrement(&g_xbox_vblank_count);
 
     if (!xbox_GetConnectedInterrupt(NV2A_VECTOR))
         return;
 
-    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) |= NV2A_PCRTC_INTR_VBLANK;
+    /* Bit 0 plus a marker bit the title's acknowledge (a write of 1) drops:
+     * the NV2A ack thread holds both registers pending until it sees that,
+     * because the DPC that counts the vblank runs after the ISR returns. */
+    BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0) =
+        NV2A_PCRTC_INTR_VBLANK | 0x80000000u;
     BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0)   |= NV2A_PMC_INTR_PCRTC;
+    {   /* its acknowledge is watched for on a thread of its own */
+        extern void xbox_Nv2aVblankRaised(void);
+        xbox_Nv2aVblankRaised();
+    }
 
     {
         static unsigned n;
@@ -3319,10 +3629,72 @@ static int dpc_pop(PendingDpc *d)
     return 1;
 }
 
-/* Run whatever is queued. Called from the timer thread, which has the guest
- * stack and TIB that a deferred routine needs. Returns 1 when it stopped on
- * a busy gate with DPCs still queued; *ran counts the DPCs it ran. */
-static int kernel_drain_dpcs(int *ran)
+/* A DPC as the console runs it: at DISPATCH_LEVEL, so no guest thread is
+ * raised beside it (xbox_DispatchLockAcquireForDpc). Level 2 already holds
+ * the lock for the whole pass, and the acquire is recursive. Past 20 ms the
+ * DPC runs without it, as it used to. (The default loop's DPCs; the paced
+ * loop's go through the gate, kernel_drain_dpcs_gated.) */
+/* For the slow-DPC lines: the CPU this thread has used, in millions of
+ * cycles. Next to the wall time it tells a DPC that was busy from one that
+ * was not running at all (descheduled, or blocked in the host). */
+static unsigned long long dpc_thread_mcycles(void)
+{
+#ifdef _WIN32
+    ULONG64 c = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c);
+    return (unsigned long long)(c / 1000000u);
+#else
+    return 0;
+#endif
+}
+
+static void kernel_run_dpc_at_dispatch(uint32_t dpc_va, uint32_t arg1, uint32_t arg2)
+{
+    extern int  xbox_DispatchLockAcquireForDpc(unsigned timeout_ms);
+    extern void xbox_DispatchLockRelease(void);
+    extern int  xbox_DispatchLockEnabled(void);
+    int got = xbox_DispatchLockEnabled() && xbox_DispatchLockAcquireForDpc(20);
+    ULONGLONG t0 = GetTickCount64(), ms;
+    unsigned long long c0 = dpc_thread_mcycles();
+    g_in_dpc = 1;
+    kernel_run_dpc(dpc_va, arg1, arg2);
+    g_in_dpc = 0;
+    if (got)
+        xbox_DispatchLockRelease();
+    /* A DPC that runs long holds every raise off with it: name it. */
+    ms = GetTickCount64() - t0;
+    if (ms >= 50) {
+        static volatile LONG said;
+        if (InterlockedIncrement(&said) <= 16) {
+            fprintf(stderr, "  [DPC] routine 0x%08X (dpc 0x%08X) ran %llu ms%s,"
+                    " %llu Mcycles on its thread\n",
+                    dpc_va ? BRIDGE_MEM32(dpc_va + 12) : 0, dpc_va, ms,
+                    got ? " holding the dispatch lock" : "",
+                    dpc_thread_mcycles() - c0);
+            fflush(stderr);
+        }
+    }
+}
+
+/* Run whatever is queued, the default loop's way: each DPC under the
+ * dispatch lock (kernel_run_dpc_at_dispatch). Called from the timer thread,
+ * which has the guest stack and TIB that a deferred routine needs. */
+static void kernel_drain_dpcs(void)
+{
+    PendingDpc d;
+
+    /* Out of the queue before it runs (dpc_pop): the routine may queue
+     * itself. */
+    while (dpc_pop(&d))
+        if (d.dpc)
+            kernel_run_dpc_at_dispatch(d.dpc, d.arg1, d.arg2);
+}
+
+/* Run whatever is queued, upstream's way, for the paced loop. Called from
+ * the timer thread, which has the guest stack and TIB that a deferred
+ * routine needs. Returns 1 when it stopped on a busy gate with DPCs still
+ * queued; *ran counts the DPCs it ran. */
+static int kernel_drain_dpcs_gated(int *ran)
 {
     *ran = 0;
     for (;;) {
@@ -3352,7 +3724,7 @@ static int kernel_drain_dpcs(int *ran)
  * cannot start without a title's TLS image for its TIB. */
 int xbox_DpcDrainTimer(int *ran)
 {
-    return kernel_drain_dpcs(ran);
+    return kernel_drain_dpcs_gated(ran);
 }
 
 /* The queue, run on a guest thread that owns "the processor at DISPATCH":
@@ -3604,6 +3976,85 @@ static XboxTimer g_timers[XBOX_MAX_TIMERS];
 static CRITICAL_SECTION g_timer_lock;
 static int g_timer_started;
 
+extern int  xbox_DispatchLockAcquire(unsigned timeout_ms);
+extern void xbox_DispatchLockRelease(void);
+extern int  xbox_DispatchLockEnabled(void);
+
+/* [HEALTH], every 10 s, always on: one line that says whether interrupts are
+ * getting through. ev 0 = a timer pass, 1 = a pass held off because a guest
+ * thread was raised, 2 = an APU interrupt delivered. A player's "the sound
+ * went bad and it lagged" then comes with numbers: what share of passes
+ * were held off, how long the dispatch lock was waited for and held (and
+ * where it was raised), how often DirectSound's ISR ran, and the APU's rate
+ * and trapped-front-end waits. */
+static void timer_health(int ev)
+{
+    extern volatile LONG g_disp_health_waits, g_disp_health_wait_us, g_disp_health_maxhold_us;
+    extern volatile LONG g_disp_health_timeouts;
+    extern volatile uint32_t g_disp_health_maxhold_site;
+    extern int mcpx_apu_health(long *stalls, long *idle_linked);
+    extern int xbox_IrqlRaisedCount(void);
+    static unsigned passes, held, apu_isr, raised_seen;
+    static ULONGLONG t0;
+    ULONGLONG now;
+
+    if (ev == 1) { held++; return; }
+    if (ev == 2) { apu_isr++; return; }
+    passes++;
+    if (xbox_IrqlRaisedCount() > 0)
+        raised_seen++;
+    now = GetTickCount64();
+    if (!t0)
+        t0 = now;
+    if (now - t0 < 10000)
+        return;
+    {
+        long stalls = 0, idle_linked = 0;
+        int rate = mcpx_apu_health(&stalls, &idle_linked);
+        fprintf(stderr, "  [HEALTH] %u timer passes, %u%% with a guest raised, %u held off;"
+                " APU ISR %u; lock waits %ld (%ld ms, %ld gave up), longest hold %ld ms at"
+                " guest 0x%08X; APU %d frames/s, %ld trapped-FE waits, %ld idle voices"
+                " linked\n",
+                passes, passes ? raised_seen * 100u / passes : 0u, held, apu_isr,
+                (long)g_disp_health_waits, (long)g_disp_health_wait_us / 1000, (long)g_disp_health_timeouts,
+                (long)g_disp_health_maxhold_us / 1000, g_disp_health_maxhold_site, rate, stalls,
+                idle_linked);
+        fflush(stderr);
+    }
+    passes = held = apu_isr = raised_seen = 0;
+    g_disp_health_waits = g_disp_health_wait_us = g_disp_health_maxhold_us = 0;
+    g_disp_health_timeouts = 0;
+    g_disp_health_maxhold_site = 0;
+    t0 = now;
+}
+
+/* The APU's line (vector 5): DirectSound's ISR, while it is up. The ISR
+ * acknowledges through ISTS, which lowers it. src/apu sets the hook and
+ * the line (g_xbox_apu_irq_poll, g_xbox_apu_irq_line) when it delivers
+ * through the kernel; if it delivers on its own thread (upstream's apu_core)
+ * it sets neither and this does nothing. On the paced loop, only with the
+ * one-CPU gate free (a level line: the next pass takes it). */
+static void kernel_apu_line_service(int gated)
+{
+    if (g_xbox_apu_irq_poll)
+        g_xbox_apu_irq_poll();
+    if (g_xbox_apu_irq_line && xbox_GetConnectedInterrupt(5)) {
+        static unsigned n;
+        int claimed;
+        if (gated && !xbox_DispatchGateTryEnter())
+            return;
+        claimed = kernel_call_isr(5);
+        if (gated)
+            xbox_DispatchGateLeave();
+        timer_health(2);
+        if (n++ < 3) {
+            fprintf(stderr, "  [APU] interrupt -> ISR %s\n",
+                    claimed < 0 ? "not callable" : claimed ? "claimed it" : "declined it");
+            fflush(stderr);
+        }
+    }
+}
+
 /* Whether the timer thread runs the paced loop below (kernel_timer_loop_ns):
  * only for what needs it, the 60 Hz vblank (RECOMP_VBLANK=paced) and the
  * one-CPU gate (RECOMP_DISPATCH_GATE), whose DPCs wait on a busy gate.
@@ -3629,8 +4080,10 @@ static long long kernel_timer_clock_ms(void)
 }
 
 /* Fire every kernel timer due at now_ms. Returns how many fired;
- * *next_due_ms is the earliest still armed, -1 when none. */
-static int kernel_fire_timers(long long now, long long *next_due_ms)
+ * *next_due_ms is the earliest still armed, -1 when none. gated: the paced
+ * loop's way (a timer DPC through the one-CPU gate, queued when it is busy);
+ * otherwise the default loop's, under the dispatch lock. */
+static int kernel_fire_timers(long long now, long long *next_due_ms, int gated)
 {
     int i, fired = 0;
 
@@ -3662,7 +4115,9 @@ static int kernel_fire_timers(long long now, long long *next_due_ms)
          * queued DPC it runs only while the one-CPU gate is free; with a
          * guest at DISPATCH it is queued instead, so the vblank and timer
          * source never waits for the gate. */
-        if (dpc) {
+        if (dpc && !gated) {
+            kernel_run_dpc_at_dispatch(dpc, 0, 0);
+        } else if (dpc) {
             if (xbox_DispatchGateTryEnter()) {
                 kernel_run_dpc(dpc, 0, 0);
                 xbox_DispatchGateLeave();
@@ -3709,10 +4164,12 @@ static void kernel_timer_loop_ns(void)
         /* Wakeable: KeInsertQueueDpc ends it, so a DPC that no guest thread
          * drains at a raise runs now rather than at the next edge. */
         xbox_HostTimerSleepNs(wait);
+        timer_health(0);   /* the [HEALTH] line, as the default loop prints it */
         kernel_vblank_tick_ns(xbox_HostNowNs(), &vbl_next);
-        busy = kernel_drain_dpcs(&ran);   /* deferred work, before due timers */
+        busy = kernel_drain_dpcs_gated(&ran);   /* deferred work, before due timers */
         now_ms = kernel_timer_clock_ms();
-        kernel_fire_timers(now_ms, &timer_due);
+        kernel_fire_timers(now_ms, &timer_due, 1);
+        kernel_apu_line_service(xbox_DispatchGateOn());
         if (g_dpc_head != g_dpc_tail)     /* a timer DPC queued on a busy gate */
             busy = 1;
 
@@ -3737,11 +4194,91 @@ static void kernel_timer_loop_ns(void)
     }
 }
 
+/* The default timer loop (ours): a 1 ms wait, woken at once by a device
+ * model's interrupt (xbox_KernelWakeInterrupts); the vblank, the APU line,
+ * DPCs before due timers; held off while a guest thread is raised. */
+static void kernel_timer_loop_default(int slot)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    /* A millisecond timer, so the loop below -- vblank, DPCs, timers -- wakes
+     * when asked to rather than on the default 15.6 ms tick. */
+#ifdef _WIN32
+    timeBeginPeriod(1);
+#endif
+    g_timer_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    for (;;) {
+        long long timer_due;
+        int disp = 0;
+        static unsigned held_off;
+
+        if (g_timer_wake)
+            WaitForSingleObject(g_timer_wake, 1);
+        else
+            Sleep(1);
+
+        /* Every routine this thread runs returns to it with the stack as it
+         * was; one that does not leaves the next ISR or DPC running on a
+         * frame that is off by the difference. Say so once, with the size.
+         * (kernel_run_dpc now restores esp itself, CallbackRegs.) */
+        if (g_esp != XBOX_WORKER_STACK_TOP(slot)) {
+            static int warned;
+            if (!warned) {
+                warned = 1;
+                fprintf(stderr, "  [KERNEL] timer thread esp drifted: 0x%08X,"
+                        " expected 0x%08X\n", g_esp,
+                        (uint32_t)XBOX_WORKER_STACK_TOP(slot));
+                fflush(stderr);
+            }
+        }
+
+        /* Not while a guest thread holds DISPATCH_LEVEL.
+         *
+         * On the console, raising IRQL masks this whole path: the vblank
+         * ISR, the DPCs it queues and timer DPCs cannot run until the raising
+         * thread lowers, which is the only thing that keeps them out of the
+         * structures the thread is editing. Here they ran on this host thread
+         * in parallel with it. Amped 2's level load then faulted at random
+         * places -- a CString with a null buffer inside a D3D callback on this
+         * thread in one run, a garbage pointer in the USB class driver on the
+         * main thread in the next. The OHCI thread has had the same gate for
+         * the same reason; this is the timer thread catching up. Bounded like
+         * OHCI's, so a leaked raise delays interrupts instead of ending them. */
+        timer_health(0);
+        if (xbox_IrqlBlocksInterrupts() && ++held_off <= 200u) {
+            timer_health(1);
+            continue;
+        }
+        held_off = 0;
+
+        kernel_vblank_tick();  /* the GPU's frame clock */
+        kernel_apu_line_service(0);
+        /* RECOMP_DISPATCH_LOCK=2: DPCs and timer DPCs run holding the dispatch lock (kernel_hal.c):
+         * no guest thread is at DISPATCH while they run, and none can
+         * raise until they are done -- not just "none was raised when we
+         * looked", which left a window. ISRs above keep the bounded gate:
+         * on the console they preempt DISPATCH code. */
+        disp = xbox_DispatchLockEnabled() >= 2 ? xbox_DispatchLockAcquire(50) : 0;
+        kernel_drain_dpcs();   /* deferred work, before due timers */
+        /* Outside the timer lock: a routine can set or cancel timers. A
+         * fired timer wakes anyone parked on its shadow event. */
+        kernel_fire_timers(kernel_timer_clock_ms(), &timer_due, 0);
+        if (disp) {
+            disp = 0;
+            xbox_DispatchLockRelease();
+        }
+    }
+}
+
 static DWORD WINAPI kernel_timer_thread(LPVOID unused)
 {
     int slot = xbox_worker_stack_alloc();
 
     (void)unused;
+    /* ISRs and DPCs are guest code, so this shares the guest CPU -- above
+     * every guest thread, as interrupts are on the console. */
+    xbox_PinGuestThread();
     if (slot < 0) {
         fprintf(stderr, "  [KERNEL] timer thread has no worker stack; "
                         "timer DPCs will not run\n");
@@ -3765,18 +4302,11 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
     }
 
     if (!kernel_timer_paced()) {
-        /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
-         * vblank tick when RECOMP_VBLANK asks for it, DPCs before due
-         * timers. */
-        for (;;) {
-            long long timer_due;
-            int ran;
-
-            Sleep(10);
-            kernel_vblank_tick();  /* the GPU's frame clock */
-            kernel_drain_dpcs(&ran);
-            kernel_fire_timers(kernel_timer_clock_ms(), &timer_due);
-        }
+        /* Neither upstream's 60 Hz vblank schedule nor its gate: our loop,
+         * the default (what Amped 2 plays on). Upstream's plain 10 ms tick
+         * that stood here is replaced by it. */
+        kernel_timer_loop_default(slot);
+        return 0;
     }
 
 #ifdef _WIN32
@@ -4097,6 +4627,79 @@ static HANDLE bridge_resolve_handle(uint32_t token)
     return (HANDLE)(uintptr_t)token;
 }
 
+/* The host object behind a Ke* dispatcher-object pointer.
+ *
+ * Ke* calls take object *pointers* (PKEVENT, PKTIMER, ...), not handles.
+ * Objects the title built through KeInitializeEvent/-Timer have a shadow host
+ * handle; a tagged value is a handle from the Nt* layer. Anything else used
+ * to fall through bridge_resolve_handle, which passes an untagged value back
+ * as a HANDLE unchanged, so a wait on a raw guest KEVENT waited on the
+ * address itself: WAIT_FAILED at once, forever.
+ *
+ * XDK code often initialises an event inline rather than through
+ * KeInitializeEvent (which Amped 2 does not even import): it writes the
+ * DISPATCHER_HEADER itself -- Type (0 notification, 1 synchronization), Size 4
+ * (sizeof(KEVENT)/4), SignalState, a self-linked wait list. Such an event gets
+ * a shadow created on first use here, of the header's own type and current
+ * state. Amped 2's movie worker (sub_00263837) waits on one on its stack with
+ * no timeout, and spun through 61 million failed waits a minute. */
+static HANDLE ke_dispatcher_handle(uint32_t va)
+{
+    HANDLE h = ke_shadow_lookup(va);
+
+    if (h)
+        return h;
+    if ((va & 0xFF000000u) != BRIDGE_HANDLE_TAG && va >= 0x00010000u
+            && va < g_xbox_ram_top) {
+        uint8_t type = BRIDGE_MEM8(va);
+        uint8_t size = BRIDGE_MEM8(va + 2);
+
+        if ((type == 0 || type == 1) && size == 4) {
+            h = CreateEventA(NULL, type == 0 /* notification: manual reset */,
+                             BRIDGE_MEM32(va + 4) != 0, NULL);
+            if (h) {
+                ke_shadow_insert(va, h);
+                return h;
+            }
+        }
+    }
+    return bridge_resolve_handle(va);
+}
+
+/* Keep an event's host shadow and its guest DISPATCHER_HEADER in step.
+ *
+ * On the console the header *is* the state, and code relies on that: D3D's
+ * vertical-blank wait (Amped 2 sub_0031AE90) clears the event by storing 0 to
+ * SignalState inline -- no KeClearEvent -- then waits for the vblank DPC's
+ * KeSetEvent. With only a host shadow, the inline clear never reached it: the
+ * first KeSetEvent left the notification event signalled for good, and the
+ * main loop spun through 38 million immediately-satisfied waits a minute.
+ *
+ * Before a wait: a guest SignalState of 0 resets the shadow. After KeSetEvent:
+ * SignalState = 1. After a satisfied wait on a synchronization (auto-reset)
+ * event: SignalState = 0, as the kernel's wait does. Non-event objects are
+ * left alone. */
+static int ke_is_event_header(uint32_t va)
+{
+    if ((va & 0xFF000000u) == BRIDGE_HANDLE_TAG || va < 0x00010000u
+            || va >= g_xbox_ram_top)
+        return 0;
+    return (BRIDGE_MEM8(va) == 0 || BRIDGE_MEM8(va) == 1)
+        && BRIDGE_MEM8(va + 2) == 4;
+}
+
+static void ke_event_before_wait(uint32_t va, HANDLE h)
+{
+    if (h && ke_is_event_header(va) && BRIDGE_MEM32(va + 4) == 0)
+        ResetEvent(h);
+}
+
+static void ke_event_after_wait(uint32_t va)
+{
+    if (ke_is_event_header(va) && BRIDGE_MEM8(va) == 1)
+        BRIDGE_MEM32(va + 4) = 0;
+}
+
 static HANDLE bridge_take_handle(uint32_t token)
 {
     if ((token & 0xFF000000u) == BRIDGE_HANDLE_TAG) {
@@ -4242,12 +4845,18 @@ static NTSTATUS bridge_create_file_impl(
              * are counted rather than printed: a looping stream re-opens a
              * missing file every loop (97 lines in 100 s on one title). The
              * report decides; with it off, every attempt prints as before. */
+            /* Access and share go with it: a sharing violation is decided
+             * by both opens' masks, and the line is the only place they
+             * show. (Ours printed them on a separate "[FILE] -> ..." line in
+             * bridge_NtCreateFile; this line replaces it.) */
             if (!xbox_missing_is_reported(gpath))
-                fprintf(stderr, "  [FILE] %s (disp %u) -> 0x%08X FAILED (win32 err=%u%s)\n",
+                fprintf(stderr, "  [FILE] %s (disp %u) -> 0x%08X FAILED (win32 err=%u%s;"
+                        " access 0x%08X share 0x%X)\n",
                         gpath, (unsigned)disposition, status, _e,
                         _e == 32u ? " ERROR_SHARING_VIOLATION"
                       : _e ==  2u ? " ERROR_FILE_NOT_FOUND"
-                      : _e ==  3u ? " ERROR_PATH_NOT_FOUND" : "");
+                      : _e ==  3u ? " ERROR_PATH_NOT_FOUND" : "",
+                        (unsigned)access, (unsigned)share);
             if (name.Buffer)
                 xbox_missing_note(gpath, status, (uint32_t)access,
                                   (uint32_t)disposition, (uint32_t)options, 0);
@@ -4709,15 +5318,74 @@ static int bridge_handle_is_async(uint32_t token)
     return 0;
 }
 
-/* Off unless RECOMP_ASYNC_IO is set, so the two behaviours stay comparable
- * rather than one being swapped in blind. */
+/* Off unless RECOMP_ASYNC_IO is set (and not to 0), so the two behaviours
+ * stay comparable rather than one being swapped in blind. A project can make
+ * it its default; Amped 2 does, for XMV. */
 static int bridge_async_io_enabled(void)
 {
     static int on = -1;
-    if (on < 0)
-        on = getenv("RECOMP_ASYNC_IO") ? 1 : 0;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_ASYNC_IO");
+        on = e && *e && *e != '0';
+    }
     return on;
 }
+
+/* RECOMP_READ_VERIFY=1: read the same bytes again through a handle of our
+ * own and compare -- whether what a title's decoder chokes on is what is on
+ * disk. Logs a mismatch with the file's path, the offset and the first
+ * differing byte (the first 32 mismatches), and a tally every 2000 reads.
+ * Windows only; elsewhere it does nothing. */
+#if defined(_WIN32)
+static void bridge_verify_read(HANDLE h, long long at, const uint8_t *got, uint32_t n)
+{
+    static int on = -1;
+    static volatile LONG reads, bad;
+    WCHAR path[MAX_PATH];
+    HANDLE h2;
+    uint8_t *mine;
+    DWORD r = 0;
+    OVERLAPPED ov;
+    uint32_t i;
+
+    if (on < 0)
+        on = getenv("RECOMP_READ_VERIFY") != NULL;
+    if (!on || !n || !got)
+        return;
+    if (!GetFinalPathNameByHandleW(h, path, MAX_PATH, 0))
+        return;
+    h2 = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     NULL, OPEN_EXISTING, 0, NULL);
+    if (h2 == INVALID_HANDLE_VALUE)
+        return;
+    mine = (uint8_t *)malloc(n);
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)at;
+    ov.OffsetHigh = (DWORD)(at >> 32);
+    if (mine && ReadFile(h2, mine, n, &r, &ov)) {
+        for (i = 0; i < n && i < r && mine[i] == got[i]; i++)
+            ;
+        if (i < n && i < r) {
+            if (InterlockedIncrement(&bad) <= 32)
+                fprintf(stderr, "  [READ] MISMATCH %S @%lld len %u: byte %u is %02X, disk has %02X\n",
+                        path, at, n, i, got[i], mine[i]);
+        } else if (r < n) {
+            if (InterlockedIncrement(&bad) <= 32)
+                fprintf(stderr, "  [READ] SHORT %S @%lld: delivered %u, disk has %u\n",
+                        path, at, n, (unsigned)r);
+        }
+    }
+    if (InterlockedIncrement(&reads) % 2000 == 0)
+        fprintf(stderr, "  [READ] verified %ld reads, %ld mismatched\n", (long)reads, (long)bad);
+    free(mine);
+    CloseHandle(h2);
+}
+#else
+static void bridge_verify_read(HANDLE h, long long at, const uint8_t *got, uint32_t n)
+{
+    (void)h; (void)at; (void)got; (void)n;
+}
+#endif
 
 /* ── NtReadFile (ordinal 219, 8 args = 32 bytes) ──────── */
 static void bridge_NtReadFile(void)
@@ -4742,13 +5410,49 @@ static void bridge_NtReadFile(void)
         off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
         poff = &off;
     }
+    {   /* RECOMP_READ_VERIFY: where a sequential read starts, for the check below. */
+        static int verify = -1;
+        if (verify < 0)
+            verify = getenv("RECOMP_READ_VERIFY") != NULL;
+#if defined(_WIN32)
+        if (verify && !poff) {
+            LARGE_INTEGER z = {0};
+            SetFilePointerEx(handle, z, &off, FILE_CURRENT);
+        }
+#endif
+    }
     g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
                 XBOX_TO_NATIVE(buffer_va), length, poff);
+    bridge_verify_read(handle, poff ? off.QuadPart : off.QuadPart,
+                       (const uint8_t *)XBOX_TO_NATIVE(buffer_va), (uint32_t)ios.Information);
+
+    /* RECOMP_DVD_SPEED=<KB/s>: take as long as a disc would -- a millisecond
+     * of seek plus the transfer at that rate. A host SSD delivers a level in
+     * a fraction of the time the title was tuned for, which moves every race
+     * between its loader and its main thread. */
+    {
+        static int kbps = -1;
+        if (kbps < 0) {
+            const char *e = getenv("RECOMP_DVD_SPEED");
+            kbps = e ? atoi(e) : 0;
+        }
+        if (kbps > 0)
+            Sleep(1 + (DWORD)((uint64_t)ios.Information * 1000u / ((uint64_t)kbps * 1024u)));
+    }
 
     /* What a read actually delivered. A decoder that rejects its input cannot
      * say whether the bytes were wrong or the read was, and the two look
-     * identical from inside the title -- the first bytes settle it. */
-    {
+     * identical from inside the title -- the first bytes settle it.
+     *
+     * Opt-in (RECOMP_READ_TRACE=1). A line and an fflush per read made
+     * Amped 2's skeleton loader, which reads a node at a time, take 11 s
+     * over one front-end character -- 71% of that thread was WriteFile --
+     * and the front end then tore the character down while it was still
+     * loading, which killed the level load. */
+    static int read_trace = -1;
+    if (read_trace < 0)
+        read_trace = getenv("RECOMP_READ_TRACE") != NULL;
+    if (read_trace) {
         const uint8_t *p = (const uint8_t *)XBOX_TO_NATIVE(buffer_va);
         uint32_t got = (uint32_t)ios.Information;
         /* The offset matters as much as the length. A title streaming a pack
@@ -5005,6 +5709,21 @@ static void bridge_NtQueryDirectoryFile(void)
                 XBOX_TO_NATIVE(info_va), length, (XBOX_FILE_INFORMATION_CLASS)info_class,
                 pfn, (BOOLEAN)restart);
     bridge_write_iostatus(ios_va, ios.Status, (uint32_t)ios.Information);
+    /* RECOMP_DIR_TRACE: each directory query, its pattern and result. */
+    {
+        static int trace = -1;
+        if (trace < 0)
+            trace = getenv("RECOMP_DIR_TRACE") != NULL;
+        if (trace)
+        {
+            PXBOX_FILE_DIRECTORY_INFORMATION e =
+                (PXBOX_FILE_DIRECTORY_INFORMATION)XBOX_TO_NATIVE(info_va);
+            int n = (g_eax == 0 && e) ? (int)e->FileNameLength : 0;
+            fprintf(stderr, "  [DIR] query class %u pattern '%.*s' restart %u -> 0x%08X '%.*s'\n",
+                    info_class, pfn ? (int)pfn->Length : 0, pfn ? pfn->Buffer : "",
+                    restart, g_eax, n > 60 ? 60 : n, n ? (const char *)e->FileName : "");
+        }
+    }
 }
 
 /* ── NtOpenSymbolicLinkObject (ordinal 203, 2 args = 8 bytes) */
@@ -5175,6 +5894,27 @@ static void bridge_NtDeviceIoControlFile(void)
                 }
             }
 
+            BRIDGE_MEM8(in_va + 2) = 0;              /* ScsiStatus = GOOD */
+            bridge_write_iostatus(ios_va, 0, in_len);
+            g_eax = 0;
+            return;
+        }
+
+        /* Any other command sent as IOCTL_SCSI_PASS_THROUGH_DIRECT (READ DVD
+         * STRUCTURE, INQUIRY, ...) is answered the same way: the drive reports
+         * GOOD and the DataBuffer holds defined bytes, not what the title's
+         * heap happened to contain. There is no disc to describe, so the
+         * contents are zero. */
+        if (ioctl == 0x4D014u && in_va && in_len >= 44) {
+            uint32_t data_va  = BRIDGE_MEM32(in_va + 20);
+            uint32_t data_len = BRIDGE_MEM32(in_va + 12);
+            uint32_t i;
+
+            fprintf(stderr, "  [FILE] DVD SCSI command 0x%02X, %u bytes "
+                            "-> zeroed\n", BRIDGE_MEM8(in_va + 28), data_len);
+            if (data_va)
+                for (i = 0; i < data_len; i++)
+                    BRIDGE_MEM8(data_va + i) = 0;
             BRIDGE_MEM8(in_va + 2) = 0;              /* ScsiStatus = GOOD */
             bridge_write_iostatus(ios_va, 0, in_len);
             g_eax = 0;
@@ -5532,16 +6272,31 @@ static void bridge_KeDisconnectInterrupt(void)
 /* KeQueryBasePriorityThread (ordinal 124, 1 arg). The implementation has
  * existed in kernel_thread.c all along; only the bridge wrapper was
  * missing, so the thunk fell through to the fallback and returned 0. */
+/* The host thread behind a guest thread object: the KE shadow holds one for
+ * every spawned worker, and the calling thread's own object is itself. The
+ * object VA used to be passed on as if it were a host handle, so
+ * Get/SetThreadPriority failed on every call and no title's priorities ever
+ * took effect -- Kung Fu Chaos raises its loader thread, and without that the
+ * order between it and the main thread on the way out of GET READY was free
+ * to differ from the console's. */
+static HANDLE bridge_thread_host(uint32_t obj)
+{
+    HANDLE h = ke_shadow_lookup(obj);
+    if (!h && obj && obj == g_thread_obj_va)
+        h = GetCurrentThread();
+    return h;
+}
+
 static void bridge_KeQueryBasePriorityThread(void)
 {
-    g_eax = (uint32_t)xbox_KeQueryBasePriorityThread(
-        XBOX_TO_NATIVE(STACK_ARG(0)));
+    HANDLE h = bridge_thread_host(STACK_ARG(0));
+    g_eax = h ? (uint32_t)xbox_KeQueryBasePriorityThread(h) : 0;
 }
 
 static void bridge_KeSetBasePriorityThread(void)
 {
-    g_eax = (uint32_t)xbox_KeSetBasePriorityThread(
-        XBOX_TO_NATIVE(STACK_ARG(0)), (LONG)STACK_ARG(1));
+    HANDLE h = bridge_thread_host(STACK_ARG(0));
+    g_eax = h ? (uint32_t)xbox_KeSetBasePriorityThread(h, (LONG)STACK_ARG(1)) : 0;
 }
 
 /* ── KeStallExecutionProcessor (ordinal 151, 1 arg) */
@@ -5859,15 +6614,18 @@ static void bridge_KeWaitForMultipleObjects(void)
     }
     if (count > BRIDGE_MAXIMUM_WAIT_OBJECTS)
         count = BRIDGE_MAXIMUM_WAIT_OBJECTS;
+    /* Object pointers, not handles -- see ke_dispatcher_handle. An event the
+     * title built itself goes through ke_guest_event_prepare first, which
+     * answers only with RECOMP_TITLE_KEVENTS=1 (upstream's opt-in); off, the
+     * default shadow and ke_event_before_wait take it. */
     for (i = 0; i < count; i++) {
         uint32_t object = objects_va ? BRIDGE_MEM32(objects_va + i * 4) : 0;
         handles[i] = ke_guest_event_prepare(object, &event_types[i]);
         if (handles[i]) {
             guest_events[i] = object;
         } else {
-            handles[i] = ke_shadow_lookup(object);
-            if (!handles[i])
-                handles[i] = bridge_resolve_handle(object);
+            handles[i] = ke_dispatcher_handle(object);
+            ke_event_before_wait(object, handles[i]);
         }
     }
 
@@ -5878,12 +6636,23 @@ static void bridge_KeWaitForMultipleObjects(void)
         XBOX_TO_NATIVE(STACK_ARG(7)));
 
     /* Only a successful wait consumes synchronization events. WaitAny's
-     * result selects one member; WaitAll consumes every signalled member. */
+     * result (STATUS_WAIT_0 + index) selects one member; WaitAll (wait_type
+     * 0) consumes every signalled member. Title-built events the opt-in
+     * path took are cleared here; the rest go through ke_event_after_wait. */
     for (i = 0; i < count; i++) {
         if (guest_events[i] && event_types[i] == 1 &&
             ((wait_type == 0 && g_eax == 0) ||
              (wait_type != 0 && g_eax < count && g_eax == i)))
             BRIDGE_MEM32(guest_events[i] + 4) = 0;
+    }
+    if (objects_va && g_eax < count) {
+        if (wait_type == 0) {
+            for (i = 0; i < count; i++)
+                if (!guest_events[i])
+                    ke_event_after_wait(BRIDGE_MEM32(objects_va + i * 4));
+        } else if (!guest_events[g_eax]) {
+            ke_event_after_wait(BRIDGE_MEM32(objects_va + g_eax * 4));
+        }
     }
 }
 
@@ -8909,16 +9678,22 @@ static void bridge_NtCreateIoCompletion(void)
 /* --- NtCreateTimer (ordinal 194, 3 args = 12 bytes)
  * NTSTATUS NtCreateTimer(PHANDLE TimerHandle, POBJECT_ATTRIBUTES
  *                        ObjectAttributes, TIMER_TYPE TimerType);
- * Creates a manual-reset waitable timer and hands its token out through the
- * handle table, matching the NtCreateEvent/NtCreateMutant pattern. */
+ * Creates a waitable timer of the asked type and hands its token out through
+ * the handle table, matching the NtCreateEvent/NtCreateMutant pattern. */
 static void bridge_NtCreateTimer(void)
 {
     HANDLE h;
 
     (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
 
-    h = CreateWaitableTimerW(NULL, TRUE, NULL);
+    if (STACK_ARG(0) && !bridge_buf_ok(STACK_ARG(0), 4, "NtCreateTimer")) {
+        g_eax = 0xC0000005u;                /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    /* TimerType 0 = NotificationTimer (stays signalled), 1 =
+     * SynchronizationTimer (released waiter resets it): XAPI's
+     * CreateWaitableTimer(bManualReset = FALSE) asks for the second. */
+    h = CreateWaitableTimerW(NULL, STACK_ARG(2) == 0, NULL);
     if (!h) {
         fprintf(stderr, "  [KERNEL] NtCreateTimer: CreateWaitableTimerW failed (error %u)\n",
                 GetLastError());
@@ -9078,17 +9853,43 @@ static void bridge_NtSetIoCompletion(void)
 }
 
 /* --- NtSetTimerEx (ordinal 229, 8 args = 32 bytes) --- */
+/* NTSTATUS NtSetTimerEx(HANDLE TimerHandle, PLARGE_INTEGER DueTime,
+ *                       PTIMER_APC_ROUTINE TimerApcRoutine, KPROCESSOR_MODE
+ *                       ApcMode, PVOID TimerContext, BOOLEAN WakeTimer,
+ *                       LONG Period, PBOOLEAN PreviousState);
+ * XAPI's SetWaitableTimer. It used to succeed without arming anything, so a
+ * title clocked by a waitable timer never ticked: SSX On Tour's 60 Hz frame
+ * clock thread (guest 0x00222E71) waits on one and re-arms it each time,
+ * and the "Saving..." screen waits on that clock for its 3 s minimum, so
+ * every save hung. A timer APC is not delivered (none seen yet). */
 static void bridge_NtSetTimerEx(void)
 {
-    (void)STACK_ARG(0);
-    (void)STACK_ARG(1);
-    (void)STACK_ARG(2);
-    (void)STACK_ARG(3);
-    (void)STACK_ARG(4);
-    (void)STACK_ARG(5);
-    (void)STACK_ARG(6);
-    (void)STACK_ARG(7);
-    g_eax = 0;
+    HANDLE   h       = bridge_resolve_handle(STACK_ARG(0));
+    uint32_t due_va  = STACK_ARG(1);
+    uint32_t apc     = STACK_ARG(2);
+    LONG     period  = (LONG)STACK_ARG(6);
+    uint32_t prev_va = STACK_ARG(7);
+    LARGE_INTEGER due;
+
+    if (!h) {
+        g_eax = 0xC0000008u;                /* STATUS_INVALID_HANDLE */
+        return;
+    }
+    if (!bridge_buf_ok(due_va, 8, "NtSetTimerEx")
+            || (prev_va && !bridge_buf_ok(prev_va, 1, "NtSetTimerEx"))) {
+        g_eax = 0xC0000005u;                /* STATUS_ACCESS_VIOLATION */
+        return;
+    }
+    due.QuadPart = (LONGLONG)((uint64_t)BRIDGE_MEM32(due_va)
+                              | ((uint64_t)BRIDGE_MEM32(due_va + 4) << 32));
+    if (apc) {
+        static int warned;
+        if (!warned++)
+            fprintf(stderr, "  [KERNEL] NtSetTimerEx: timer APC 0x%08X not delivered\n", apc);
+    }
+    if (prev_va)                    /* the prior state is not tracked: "was not signalled" */
+        BRIDGE_MEM8(prev_va) = 0;
+    g_eax = SetWaitableTimer(h, &due, period, NULL, NULL, FALSE) ? 0 : 0xC000000Du;
 }
 
 /* --- NtSignalAndWaitForSingleObjectEx (ordinal 230, 5 args = 20 bytes) --- */
@@ -10184,7 +10985,76 @@ static int stdcall_args_for_ordinal(ULONG ordinal)
     }
 }
 
+/* ── RECOMP_IO_TRACE=<ms>: file calls that take at least <ms> ──────────
+ * A title's file calls run on its own thread, often the game loop's, so a
+ * slow one is a frame the player sees stop (a save in the middle of a run).
+ * Set, the file bridges below are swapped for timed copies when the thunk
+ * table is filled; unset, nothing changes and nothing is measured. One line
+ * per slow call: the call, how long, the guest handle and the thread. */
+static double io_trace_ms(void)
+{
+    static double ms = -1;
+    if (ms < 0) {
+        const char *e = getenv("RECOMP_IO_TRACE");
+        ms = (e && *e) ? atof(e) : 0;
+        if (ms < 0) ms = 0;
+    }
+    return ms;
+}
+
+static void io_trace_note(const char *name, uint32_t handle, LARGE_INTEGER a)
+{
+    static LARGE_INTEGER f;
+    LARGE_INTEGER b;
+    double ms;
+    QueryPerformanceCounter(&b);
+    if (!f.QuadPart) QueryPerformanceFrequency(&f);
+    ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)f.QuadPart;
+    if (ms >= io_trace_ms())
+        fprintf(stderr, "  [IO] %s %.1f ms (handle 0x%08X, thread %lu)\n",
+                name, ms, handle, (unsigned long)GetCurrentThreadId());
+}
+
+/* The handle is the first argument of each of these, read before the call. */
+#define IO_TIMED_BRIDGE(fn)                                               \
+    static void timed_bridge_##fn(void)                                   \
+    {                                                                     \
+        uint32_t h = STACK_ARG(0);                                        \
+        LARGE_INTEGER a;                                                  \
+        QueryPerformanceCounter(&a);                                      \
+        bridge_##fn();                                                    \
+        io_trace_note(#fn, h, a);                                         \
+    }
+IO_TIMED_BRIDGE(NtCreateFile)
+IO_TIMED_BRIDGE(NtOpenFile)
+IO_TIMED_BRIDGE(NtReadFile)
+IO_TIMED_BRIDGE(NtWriteFile)
+IO_TIMED_BRIDGE(NtFlushBuffersFile)
+IO_TIMED_BRIDGE(NtSetInformationFile)
+IO_TIMED_BRIDGE(NtDeleteFile)
+IO_TIMED_BRIDGE(NtClose)
+
+static bridge_func_t bridge_for_ordinal_untimed(ULONG ordinal);
+
 static bridge_func_t bridge_for_ordinal(ULONG ordinal)
+{
+    if (io_trace_ms() > 0) {
+        switch (ordinal) {
+        case 187: return timed_bridge_NtClose;
+        case 190: return timed_bridge_NtCreateFile;
+        case 195: return timed_bridge_NtDeleteFile;
+        case 198: return timed_bridge_NtFlushBuffersFile;
+        case 202: return timed_bridge_NtOpenFile;
+        case 219: return timed_bridge_NtReadFile;
+        case 226: return timed_bridge_NtSetInformationFile;
+        case 236: return timed_bridge_NtWriteFile;
+        default: break;
+        }
+    }
+    return bridge_for_ordinal_untimed(ordinal);
+}
+
+static bridge_func_t bridge_for_ordinal_untimed(ULONG ordinal)
 {
     switch (ordinal) {
     /* Threading */
@@ -10839,7 +11709,15 @@ static void kernel_thunk_dispatch_body(void)
         fflush(stderr);
     }
 
-    {
+    /* RECOMP_KERNEL_SUMMARY: every 2 s, the call count and the six busiest
+     * ordinals. Opt-in: it ran on whichever guest thread crossed the 2 s
+     * mark (often several at once) and printed and flushed from inside the
+     * dispatch, and Amped 2's ML1 hitched for about 100 ms every 2 s,
+     * holding it near 55 fps against a 60 Hz display. */
+    static int summary_on = -1;
+    if (summary_on < 0)
+        summary_on = getenv("RECOMP_KERNEL_SUMMARY") != NULL;
+    if (summary_on) {
         static DWORD last_summary_tick = 0;
         DWORD now = GetTickCount();
         if (last_summary_tick == 0) last_summary_tick = now;
@@ -10913,7 +11791,47 @@ static void kernel_thunk_dispatch_body(void)
         }
     }
 
-    if (bridge) {
+    if (bridge && g_in_dpc) {
+        /* A kernel call inside a DPC that takes long holds the dispatch
+         * lock all that time, and every raising thread waits on it: name
+         * it, with its first arguments. */
+        /* The performance counter, not GetTickCount64: that moves in 15.6 ms
+         * steps, so any call that straddles one read as 15 ms, and a busy
+         * DPC "took 15 ms" in one trivial call per tick. */
+        LARGE_INTEGER q0, q1, qf;
+        ULONGLONG ms;
+        unsigned long long c0 = dpc_thread_mcycles();
+        uint32_t ret = BRIDGE_MEM32(g_esp);
+        uint32_t a0 = BRIDGE_MEM32(g_esp + 4), a1 = BRIDGE_MEM32(g_esp + 8);
+        uint32_t a2 = BRIDGE_MEM32(g_esp + 12);
+        /* RtlEnterCriticalSection (277) may wait for a guest thread, which
+         * may need to raise first: not with the dispatch lock held (see
+         * xbox_DispatchLockSuspend). RECOMP_DPC_CS_KEEP_LOCK=1: the old way. */
+        static int keep = -1;
+        if (keep < 0) keep = getenv("RECOMP_DPC_CS_KEEP_LOCK") != NULL;
+        QueryPerformanceCounter(&q0);
+        if (ordinal == 277 && !keep) {
+            extern int  xbox_DispatchLockSuspend(void);
+            extern void xbox_DispatchLockResume(int depth, int dpc);
+            int depth = xbox_DispatchLockSuspend();
+            bridge();
+            xbox_DispatchLockResume(depth, 1);
+        } else {
+            bridge();
+        }
+        QueryPerformanceCounter(&q1);
+        QueryPerformanceFrequency(&qf);
+        ms = (ULONGLONG)((q1.QuadPart - q0.QuadPart) * 1000 / qf.QuadPart);
+        if (ms >= 10) {
+            static volatile LONG said;
+            if (InterlockedIncrement(&said) <= 16)
+                fprintf(stderr, "  [DPC] kernel ordinal %lu took %llu ms in a DPC"
+                        " (args 0x%08X 0x%08X 0x%08X, from 0x%08X), %llu Mcycles"
+                        " on its thread\n",
+                        (unsigned long)ordinal, ms, a0, a1, a2, ret,
+                        dpc_thread_mcycles() - c0);
+        }
+    } else if (bridge) {
         bridge();
     } else {
         /* No specific bridge - return 0. Warn once per ordinal rather than
@@ -11155,7 +12073,9 @@ void xbox_kernel_bridge_init(void)
             uint32_t current = BRIDGE_MEM32(va);
             int slot;
 
-            if (!(current & 0x80000000)) {
+            if (!(current & 0x80000000u) ||
+                (current & 0x7FFFFFFFu) == 0 ||
+                (current & 0x7FFFFFFFu) > XBOX_KERNEL_THUNK_TABLE_SIZE) {
                 continue;            /* NULL separator or ordinary data */
             }
             slot = g_thunk_table_count + i;   /* park these above the main run */

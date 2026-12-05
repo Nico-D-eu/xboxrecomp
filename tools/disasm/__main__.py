@@ -86,15 +86,6 @@ def main():
              "into each other.",
     )
 
-    parser.add_argument(
-        "--skip-library-immediates",
-        action="store_true",
-        help="An immediate in a library section (D3D, DSOUND, XPP, ...) never "
-             "starts a function in .text. For titles whose XDK code holds "
-             "register constants equal to .text addresses (NFSU1). Off by "
-             "default.",
-    )
-
     args = parser.parse_args()
 
     try:
@@ -104,9 +95,8 @@ def main():
 
         extra = [s.strip() for s in args.extra_sections.split(",")] if args.extra_sections else []
         seed_funcs = []
-        observed = set()
         for _seed_path in (args.seed_functions or []):
-            _got = _load_seed_functions(_seed_path, observed)
+            _got = _load_seed_functions(_seed_path)
             seed_funcs.extend(_got)
             if args.verbose:
                 print(f"  Seed file {_seed_path}: {len(_got)} addresses")
@@ -121,8 +111,6 @@ def main():
             force=args.force,
             extra_sections=extra,
             seed_functions=seed_funcs,
-            observed_seeds=observed,
-            skip_library_immediates=args.skip_library_immediates,
         )
         success = disassembler.run()
         sys.exit(0 if success else 1)
@@ -143,19 +131,25 @@ def main():
         sys.exit(2)
 
 
-def _load_seed_functions(path, observed=None):
+def _load_seed_functions(path, observed=None, not_functions=None):
     """Load seed function addresses from a JSON file.
 
-    Entries marked "observed" (tools.seed_from_log writes them: a run
-    actually called or started a thread there) are also added to `observed`.
-    Entries written by seed_from_log before it set the field say so in their
-    note, and count too.
+    Entries marked "observed" (tools.seed_from_log writes them) are also
+    added to `observed` when a set is given.
+
+    Entries marked "not_function": true are never returned as seeds; they go
+    into `not_functions` when a set is given. This fork's discovery does not
+    take a not-function list (upstream's does), so main() only drops them.
     """
     import json
     with open(path) as f:
         data = json.load(f)
     addrs = []
     for entry in data:
+        if isinstance(entry, dict) and "start" in entry and entry.get("not_function"):
+            if not_functions is not None:
+                not_functions.add(int(entry["start"], 16))
+            continue
         if isinstance(entry, dict) and "start" in entry:
             addr = int(entry["start"], 16)
             addrs.append(addr)

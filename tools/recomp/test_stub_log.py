@@ -50,7 +50,10 @@ def _emit(output_dir):
 def test_stub_calls_the_one_shot_log_and_still_pops():
     with tempfile.TemporaryDirectory() as out:
         stubs = _emit(out)
-    assert 'getenv("RECOMP_STUB_LOG")' in stubs
+    # The log is the runtime's xbox_StubHit: the generated file includes no
+    # CRT header (a title's Ghidra-named CRT functions would clash with it).
+    assert "void xbox_StubHit(uint32_t va, uint32_t ret, uint32_t esp);" in stubs
+    assert "<stdio.h>" not in stubs
     assert (f"void sub_{MISSING:08X}(void) {{ RECOMP_STUB_HIT(0x{MISSING:08X}u); "
             "g_esp += 12;") in stubs
 
@@ -63,6 +66,23 @@ static uint32_t g_esp = 16;
 """
 
 _MAIN_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+/* The runtime's xbox_StubHit (kernel_hal.c), as it is there. */
+void xbox_StubHit(uint32_t va, uint32_t ret, uint32_t esp)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_STUB_LOG");
+        on = e && *e && *e != '0';
+    }
+    if (!on)
+        return;
+    fprintf(stderr, "[STUB] unresolved 0x%08X reached, return 0x%08X esp 0x%08X
+",
+            (unsigned)va, (unsigned)ret, (unsigned)esp);
+    fflush(stderr);
+}
 #include "recomp_stubs_unresolved.c"
 int main(void)
 {

@@ -1,10 +1,8 @@
 /*
- * MCPX APU MMIO Hook - trapped APU register access
+ * MCPX APU MMIO Hook - VEH instruction decoder for APU register access
  *
- * Decodes the faulting instruction with the shared trapped-MMIO decoders
- * (src/platform/mmio_decode.h on x86-64 under a VEH, mmio_decode_a64.h on
- * POSIX arm64 under SIGBUS/SIGSEGV) and routes reads/writes through the MCPX
- * APU register handlers.
+ * Reuses the same x86-64 instruction decoder pattern as nv2a_mmio_hook.c
+ * but routes reads/writes through the MCPX APU register handlers.
  */
 
 #include "apu.h"
@@ -17,12 +15,15 @@
  * platform's MMIO hook is active, so define it before the #if guard. */
 MCPXAPUState *g_apu_state = NULL;
 
-/* Windows: a VEH hands over the CONTEXT. POSIX arm64: a SIGBUS/SIGSEGV
- * handler hands over the ucontext (apu_hook_handle_mmio_posix, at the end).
- * x86-64 Linux has no trap yet. */
+/* The MMIO hook is an x86-64 instruction decoder. On Windows the title's VEH
+ * hands it the CONTEXT; on POSIX x86-64 xbox_PosixMmioFault hands it the
+ * registers copied out of the signal's ucontext_t (mmio_ctx_t). An arm64
+ * host uses apu_hook_handle_mmio_posix and the A64 decoder instead. */
+#if defined(_WIN32) || defined(__x86_64__)
 #if defined(_WIN32)
 #include <windows.h>
-#include "../platform/mmio_decode.h"
+#endif
+#include "mmio_decode.h"   /* mmio_ctx_t */
 
 /* APU MMIO base in Xbox VA space */
 #define APU_MMIO_BASE  0xFE800000u
@@ -37,16 +38,16 @@ static int g_apu_mmio_decode_fail = 0;
 
 /* ============================================================
  * Instruction decoding: the shared trapped-MMIO decoder
- * (src/platform/mmio_decode.h, covered by tests/mmio_decode), with the
- * APU register model behind it. It also serves the ALU and TEST-immediate
- * forms DirectSound polls with (test dword [reg+disp], imm32), which a
- * private MOV/TEST/CMP/OR/AND decoder here did not.
+ * (src/platform/mmio_decode.h), with the APU register model behind it, as
+ * upstream's APU hook has it. The private MOV/MOVZX/TEST/CMP/OR/AND decoder
+ * that was here missed the TEST-immediate and other ALU forms: a Clang
+ * build of Amped 2 compiles DirectSound's poll to
+ * `test dword [rbx+rax+disp32], imm32` (F7 /0) and died on it at boot.
  * ============================================================ */
 
-/* The model's registers are 32-bit and its read/write ignore the size, so an
- * 8-byte access (the decoder emits size 8 for REX.W) is two 4-byte accesses
- * here; handing it over whole drops the high dword on a store and returns
- * zero for it on a load. The POSIX arm64 hook below splits the same way. */
+/* The model's registers are 32-bit, so an 8-byte access (size 8 for REX.W)
+ * is two 4-byte accesses; handed over whole, the high dword was dropped on
+ * a store and read back as zero. */
 static uint64_t apu_mmio_rd(void *dev, uint32_t off, int size)
 {
     g_apu_mmio_read_count++;
@@ -69,7 +70,7 @@ static void apu_mmio_wr(void *dev, uint32_t off, uint64_t v, int size)
     mcpx_apu_mmio_write((MCPXAPUState *)dev, off, v, (unsigned)size);
 }
 
-static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_write)
+static bool apu_decode_and_handle(mmio_ctx_t ctx, uint32_t mmio_offset, int is_write)
 {
     const uint8_t *ip = (const uint8_t *)ctx->Rip;
 
@@ -92,7 +93,7 @@ static bool apu_decode_and_handle(PCONTEXT ctx, uint32_t mmio_offset, int is_wri
  * Public API (called from VEH in main.c)
  * ============================================================ */
 
-bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
+bool apu_hook_handle_mmio(mmio_ctx_t ctx, uintptr_t fault_addr,
                           uint32_t fault_xbox_va, int is_write)
 {
     uint32_t mmio_offset = fault_xbox_va - APU_MMIO_BASE;
@@ -102,7 +103,7 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
      * a title that waits on one waits forever, and the only way to work out
      * what it is waiting for is to see the register traffic that precedes the
      * wait. */
-    if (apu_env_on("RECOMP_APU_TRACE")) {
+    if (getenv("RECOMP_APU_TRACE")) {
         static unsigned n;
         if (n++ < 400) {
             /* The value as well as the offset: finding which register carries
@@ -118,12 +119,14 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
     return ok;
 }
 
-#endif /* _WIN32 */
+#endif /* _WIN32 || __x86_64__ */
 
 #if !defined(_WIN32) && defined(__aarch64__)
 /* POSIX arm64: the same hook over sigaction + ucontext, with the A64 decoder
  * (src/platform/mmio_decode_a64.h). The host's fault handler reaches it
- * through xbox_PosixMmioFault before it reports a crash. */
+ * through xbox_PosixMmioFault before it reports a crash. Upstream v0.16.0
+ * has this block; it was lost when this fork kept its own APU, so an arm64
+ * build failed to link. */
 #include <signal.h>
 #include "../platform/mmio_decode_a64.h"
 
@@ -132,9 +135,9 @@ bool apu_hook_handle_mmio(PCONTEXT ctx, uintptr_t fault_addr,
 
 static int g_apu_mmio_decode_fail;
 
-/* The model's registers are 32-bit and its read/write ignore the size, so an
- * 8-byte access (ldr/str x, a d register, each half of a q register) is two
- * 4-byte accesses here, as on Windows. */
+/* The model's registers are 32-bit, so an 8-byte access (ldr/str x, a d
+ * register, each half of a q register) is two 4-byte accesses, as on
+ * Windows. */
 static uint64_t apu_mmio_rd(void *dev, uint32_t off, int size)
 {
     if (size == 8) {
@@ -170,13 +173,12 @@ bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
     if (mmio_emulate_a64(uc, off, g_apu_state, apu_mmio_rd, apu_mmio_wr))
         return true;
     g_apu_mmio_decode_fail++;
-    /* stdio in a signal handler is not async-signal-safe. The process is
-     * about to die of this fault anyway, and the line is what says why;
-     * capped at 20, as on Windows. */
+    /* stdio in a signal handler is not async-signal-safe; the process is
+     * about to die of this fault anyway and the line says why. Capped. */
     if (g_apu_mmio_decode_fail <= 20)
         fprintf(stderr, "[APU] MMIO decode fail at PC=%p insn=%08X offset=0x%X\n",
                 (void *)(uintptr_t)A64_CTX_PC(uc),
                 *(const uint32_t *)(uintptr_t)A64_CTX_PC(uc), off);
     return false;
 }
-#endif
+#endif /* !_WIN32 && __aarch64__ */

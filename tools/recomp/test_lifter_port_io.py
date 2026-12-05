@@ -5,6 +5,9 @@ D3D's vblank ISR reads the video encoder's field pin that way (port 0x80C0,
 bit 5), so the field it recorded never changed, D3DDevice_GetDisplayFieldStatus
 said "odd" for ever, and the XMV player -- which starts its clock on an even
 field -- never showed Burnout 3's first intro frame.
+
+The expected text is the merged lifter's (amped2-fixes + upstream v0.16):
+ports are passed as uint16_t, to the one runtime definition in kernel_hal.c.
 """
 import unittest
 
@@ -31,17 +34,16 @@ class PortIoTest(unittest.TestCase):
 
     def test_in_al_dx_writes_only_al(self):
         lifter, out = _lift("in", "al, dx", [_reg("al"), _reg("dx")])
-        self.assertIn("SET_LO8(eax, xbox_PortIn((edx & 0xFFFFu), 1));", out)
+        self.assertIn("SET_LO8(eax, xbox_PortIn((uint16_t)LO16(edx), 1));", out)
         self.assertEqual(lifter.unimplemented, {})
 
     def test_in_eax_imm_port(self):
         _, out = _lift("in", "eax, 0x61", [_reg("eax"), _imm(0x61)])
-        self.assertIn("xbox_PortIn(0x61u, 4)", out)
+        self.assertIn("eax = xbox_PortIn((uint16_t)0x61, 4);", out)
 
     def test_out_dx_al(self):
         lifter, out = _lift("out", "dx, al", [_reg("dx"), _reg("al")])
-        self.assertIn("xbox_PortOut((edx & 0xFFFFu), (uint32_t)(LO8(eax)), 1);",
-                      out)
+        self.assertIn("xbox_PortOut((uint16_t)LO16(edx), LO8(eax), 1);", out)
         self.assertNotIn("RECOMP_UNIMPL", out)
         self.assertEqual(lifter.unimplemented, {})
 
@@ -49,8 +51,8 @@ class PortIoTest(unittest.TestCase):
         import pathlib
         hdr = (pathlib.Path(__file__).resolve().parents[2] / "templates" /
                "runtime" / "recomp_types.h").read_text(encoding="utf-8")
-        self.assertIn("uint32_t xbox_PortIn(uint32_t port, int width);", hdr)
-        self.assertIn("void     xbox_PortOut(", hdr)
+        self.assertIn("uint32_t xbox_PortIn(uint16_t port, int size);", hdr)
+        self.assertIn("void xbox_PortOut(uint16_t port, uint32_t value, int size);", hdr)
 
 
 if __name__ == "__main__":

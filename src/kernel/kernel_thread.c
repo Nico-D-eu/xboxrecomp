@@ -38,6 +38,11 @@ static DWORD WINAPI xbox_thread_wrapper(LPVOID lpParameter)
      * never return (calling PsTerminateSystemThread instead) */
     HeapFree(GetProcessHeap(), 0, lpParameter);
 
+    {
+        extern void xbox_PinGuestThread(void);
+        xbox_PinGuestThread();          /* one guest CPU */
+    }
+
     xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_THREAD, "Thread %u starting at %p",
         GetCurrentThreadId(), info.StartRoutine);
 
@@ -243,6 +248,11 @@ static LONG win32_priority_to_xbox(int priority)
     }
 }
 
+/* Thread is the *resolved host handle* for the guest thread object, not the
+ * object itself: the Xbox API takes a PKTHREAD, and the bridge turns it into a
+ * handle (thobj_handle_from_object) before calling here, because a KTHREAD
+ * address is not something the host can act on. NULL when it did not resolve,
+ * which the shim answers with a normal priority rather than a fault. */
 LONG __stdcall xbox_KeSetBasePriorityThread(PVOID Thread, LONG Increment)
 {
     HANDLE hThread = (HANDLE)Thread;
@@ -262,6 +272,7 @@ LONG __stdcall xbox_KeSetBasePriorityThread(PVOID Thread, LONG Increment)
     return previous;
 }
 
+/* Thread as in xbox_KeSetBasePriorityThread: already a host handle. */
 LONG __stdcall xbox_KeQueryBasePriorityThread(PVOID Thread)
 {
     HANDLE hThread = (HANDLE)Thread;

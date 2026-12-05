@@ -21,6 +21,12 @@
 #if defined(_WIN32)
 #include <intrin.h>
 #endif
+
+/* Called before the process exits by a path that skips atexit (ExitProcess,
+ * _exit): the host sets it when its logs are buffered, so the last lines --
+ * usually the ones that matter -- reach the file. (Defined on every host now:
+ * the exit paths below call it, and upstream builds POSIX hosts too.) */
+void (*g_xbox_flush_logs)(void);
 #if defined(_MSC_VER) && !defined(__clang__)
 #pragma intrinsic(_ReturnAddress)
 #define IRQL_CALLER() _ReturnAddress()
@@ -62,9 +68,46 @@ extern ptrdiff_t g_xbox_mem_offset;
 static XBOX_THREAD_LOCAL int t_release_due;
 static void irql_release_due(void);
 
+/* The thread that owns XBOX_TIB_MAIN: the one that ran xbox_kernel_init and
+ * goes on to run the title's entry point (set in kernel_thunks.c).
+ *
+ * Every guest thread has a TIB of its own (bridge_thread_main, the timer
+ * thread), but a device-model thread -- the OHCI and APU models delivering an
+ * ISR at device IRQL -- never asked for one: its g_fs_base is still the
+ * thread-local default, XBOX_TIB_MAIN, the main thread's. Publishing there
+ * wrote the ISR's level into the MAIN thread's KPCR.Irql while it ran
+ * unraised, so for that moment it read as being at DIRQL: DirectSound's lock
+ * on it skipped its critical section (see above) and raced the thread that
+ * held it. Amped 2 after the v0.16 merge: XACT corrupting its state
+ * (sub_003153FE writing through -1), deadlocks in ML1, and KeBugCheck 0xA.
+ * Only the owner of a KPCR writes its IRQL. */
+DWORD g_xbox_main_thread_id;
+
+/* And only under the one-CPU gate (RECOMP_DISPATCH_GATE), by default.
+ *
+ * What DirectSound does with the byte -- skip its critical section at raised
+ * IRQL -- is only safe if a thread at DISPATCH really has the processor to
+ * itself, as on the console, and as the gate makes it here. Without the gate
+ * (Amped 2's default: guest threads run in parallel, and a raised thread
+ * holds the dispatch lock, which keeps out DPCs and other raised threads but
+ * not passive ones) the raised thread skipped the lock while a passive
+ * thread was inside it. Amped 2 after the v0.16 merge: music stopping after
+ * ~30 s in a level, crackle, freezes, and crashes in DirectSound
+ * (sub_00296B62) and XACT (sub_00028A90). Nothing was published before the
+ * merge, and that played for hours. RECOMP_IRQL_PUBLISH=1 publishes without
+ * the gate, =0 never. */
+int xbox_DispatchGateOn(void);
+
 static void irql_publish(void)
 {
-    if (g_fs_base)
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_IRQL_PUBLISH");
+        on = (e && *e) ? *e != '0' : xbox_DispatchGateOn();
+    }
+    if (on && g_fs_base
+            && (g_fs_base != XBOX_TIB_MAIN
+                || GetCurrentThreadId() == g_xbox_main_thread_id))
         *(volatile uint8_t *)((uintptr_t)g_xbox_mem_offset + g_fs_base
                               + 0x24) = (uint8_t)g_current_irql;
     if (t_release_due)
@@ -131,8 +174,10 @@ int xbox_IrqlTransitions(void)
 static struct {
     volatile LONG tid;
     void *ra;
+    uint32_t guest;                 /* the guest caller of the kernel call */
     uint32_t guest_ra, guest_esp;   /* the host ra only ever names the bridge */
 } s_holders[IRQL_HOLDERS];
+extern XBOX_THREAD_LOCAL uint32_t g_xbox_kernel_caller;   /* kernel_bridge.c (RECOMP_TLS) */
 extern RECOMP_TLS uint32_t g_esp;
 
 static void irql_holder_add(void *ra)
@@ -143,6 +188,7 @@ static void irql_holder_add(void *ra)
     for (i = 0; i < IRQL_HOLDERS; i++)
         if (InterlockedCompareExchange(&s_holders[i].tid, me, 0) == 0) {
             s_holders[i].ra = ra;
+            s_holders[i].guest = g_xbox_kernel_caller;
             s_holders[i].guest_esp = g_esp;
             s_holders[i].guest_ra = g_esp
                 ? *(uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp) : 0;
@@ -175,6 +221,287 @@ void xbox_IrqlDumpHolders(void)
                     s_holders[i].guest_ra, s_holders[i].guest_esp);
     }
     fflush(stderr);
+}
+
+/* ── The dispatch lock ──────────────────────────────────────────────────
+ *
+ * The console has one CPU, and its kernel is built for one: there are no
+ * spinlocks, only raising IRQL to DISPATCH_LEVEL, and that is enough --
+ * nothing else runs on the processor until the raiser lowers. XAPI's USB
+ * code, DirectSound and D3D all rely on it. Here guest threads run on
+ * several host cores at once, and the device threads run ISRs and DPCs
+ * beside them, so a raise excluded nobody.
+ *
+ * The count above made device threads hold back while any thread was
+ * raised, but they checked it and then ran, and a raise landing between
+ * the two still overlapped. Amped 2 lost its pad that way: XPP built a
+ * device slot at one address while the handle it returned pointed ten
+ * bytes on (diag/xinput_page0.bin, 2026-10-01), so the handle's device
+ * field stayed 0xCCCCCCCC and XInputGetState and the USB DPC then read
+ * through it -- an intermittent crash, 2 runs in 25.
+ *
+ * So raising to DISPATCH takes this lock and lowering releases it, and the
+ * threads that run ISRs and DPCs hold it while they do: one "processor" at
+ * DISPATCH at a time, as on the console. Recursive for its owner. Bounded,
+ * so that a leaked raise, which used to cost a delay, does not now cost a
+ * hang: past the timeout the caller goes on without it, as before. */
+static volatile LONG s_disp_owner;           /* thread id, 0 = free */
+static LONG s_disp_depth;                    /* owner only */
+static LARGE_INTEGER s_disp_t0;              /* when the owner took it */
+/* For the timer thread's [HEALTH] line (kernel_bridge.c), reset as it prints:
+ * contended acquires and the time spent in them, and the longest hold with
+ * the guest site that raised. */
+volatile LONG g_disp_health_waits, g_disp_health_wait_us;
+volatile LONG g_disp_health_maxhold_us;
+volatile uint32_t g_disp_health_maxhold_site;
+static uint32_t s_disp_site;                 /* the owner's guest caller */
+static XBOX_THREAD_LOCAL int s_disp_held;    /* this thread's raise took it */
+static volatile LONG s_disp_timeouts;
+/* Every acquire that gave up, for [HEALTH]. */
+volatile LONG g_disp_health_timeouts;
+/* The owner took it to run a DPC (xbox_DispatchLockAcquireForDpc). A raise
+ * queued behind a DPC waits at most XBOX_DPC_HOLD_WAIT_MS: a DPC normally
+ * takes microseconds, and the one that does not is waiting on something a
+ * guest thread provides -- the shape of the 250 ms hitches that holding the
+ * lock across a whole DPC pass gave (see dispatch_lock_level). */
+static volatile LONG s_disp_dpc;
+#define XBOX_DPC_HOLD_WAIT_MS 20u
+/* A title's way to see a stall from the inside: called by the raise that
+ * gives up on the lock, for the first three, with the holder still holding
+ * it -- so a snapshot of every thread (Amped 2's main.c) shows what the
+ * holder is stuck on. A give-up is rare in a healthy run. 0 = none. */
+void (*g_xbox_stall_hook)(unsigned long owner_tid, unsigned long waiter_tid,
+                          unsigned long long held_ms);
+/* The same snapshot for a stall seen elsewhere (the APU output's stale-loop
+ * check), with a line saying why. 0 = none. */
+void (*g_xbox_snapshot_hook)(const char *why);
+
+int xbox_DispatchLockAcquire(unsigned timeout_ms)
+{
+    LONG me = (LONG)GetCurrentThreadId();
+    ULONGLONG t0 = 0;
+    unsigned spins = 0;
+    LARGE_INTEGER wait0 = {0};
+
+    if (s_disp_owner == me) {
+        s_disp_depth++;
+        return 1;
+    }
+    for (;;) {
+        if (InterlockedCompareExchange(&s_disp_owner, me, 0) == 0) {
+            s_disp_depth = 1;
+            QueryPerformanceCounter(&s_disp_t0);
+            if (spins) {
+                LARGE_INTEGER f;
+                QueryPerformanceFrequency(&f);
+                InterlockedIncrement(&g_disp_health_waits);
+                if (wait0.QuadPart)
+                    InterlockedExchangeAdd(&g_disp_health_wait_us,
+                        (LONG)((s_disp_t0.QuadPart - wait0.QuadPart) * 1000000 / f.QuadPart));
+            }
+            s_disp_site = g_xbox_kernel_caller;
+            return 1;
+        }
+        if (!spins)
+            QueryPerformanceCounter(&wait0);
+        if (++spins < 200) {
+            YieldProcessor();
+            continue;
+        }
+        if (!t0)
+            t0 = GetTickCount64();
+        else if (GetTickCount64() - t0 >=
+                 (s_disp_dpc && timeout_ms > XBOX_DPC_HOLD_WAIT_MS
+                  ? XBOX_DPC_HOLD_WAIT_MS : timeout_ms)) {
+            InterlockedIncrement(&g_disp_health_timeouts);
+            if (InterlockedIncrement(&s_disp_timeouts) <= 8) {
+                LONG owner = s_disp_owner;
+                uint32_t guest = 0;
+                int k;
+                for (k = 0; k < IRQL_HOLDERS; k++)
+                    if (s_holders[k].tid == owner)
+                        guest = s_holders[k].guest;
+                fprintf(stderr, "  [IRQL] dispatch lock held by tid %ld%s for %llu ms"
+                        " (raised from guest 0x%08X); tid %ld (guest 0x%08X) goes on"
+                        " without it\n", (long)owner, s_disp_dpc ? " (a DPC)" : "",
+                        GetTickCount64() - t0, guest, (long)me, g_xbox_kernel_caller);
+                fflush(stderr);
+                if (g_xbox_stall_hook && s_disp_timeouts <= 3)
+                    g_xbox_stall_hook((unsigned long)owner, (unsigned long)me,
+                                      GetTickCount64() - t0);
+            }
+            return 0;
+        }
+        SwitchToThread();
+    }
+}
+
+/* For the thread that runs DPCs: a DPC runs at DISPATCH_LEVEL, so on the
+ * console no thread can be raised while it runs, and none can raise until it
+ * returns. At level 1 the timer thread only checked that nobody was raised
+ * before a pass, and a raise landing after the check ran beside the DPC.
+ * DirectSound's is the one that showed it: its trap DPC unlinks idle voices
+ * by rewriting the predecessor's link in voice memory, from its own copy of
+ * the list order, while a game thread inserted voices into the same lists.
+ * The copies drifted apart, a voice it had let go stayed linked in the
+ * hardware list, and from then on its idle trap was ignored on every frame
+ * (diag 2026-10-02, voice 0x7D with 25 dead voices behind it). */
+int xbox_DispatchLockAcquireForDpc(unsigned timeout_ms)
+{
+    int got = xbox_DispatchLockAcquire(timeout_ms);
+    if (got && s_disp_depth == 1)
+        s_disp_dpc = 1;
+    return got;
+}
+
+void xbox_DispatchLockRelease(void)
+{
+    LONG me = (LONG)GetCurrentThreadId();
+    if (s_disp_owner == me && --s_disp_depth == 0) {
+        s_disp_dpc = 0;
+        {   /* the longest hold, for [HEALTH] */
+            static LARGE_INTEGER hf;
+            LARGE_INTEGER hn;
+            long us;
+            if (!hf.QuadPart) QueryPerformanceFrequency(&hf);
+            QueryPerformanceCounter(&hn);
+            us = (long)((hn.QuadPart - s_disp_t0.QuadPart) * 1000000 / hf.QuadPart);
+            if (us > g_disp_health_maxhold_us) {
+                g_disp_health_maxhold_us = us;
+                g_disp_health_maxhold_site = s_disp_site;
+            }
+        }
+        /* RECOMP_DISPATCH_TRACE: holds of 10 ms or more, with where the
+         * holder raised (the first 64). */
+        static int trace = -1;
+        if (trace < 0)
+            trace = getenv("RECOMP_DISPATCH_TRACE") != NULL;
+        if (trace) {
+            static LARGE_INTEGER f;
+            static volatile LONG said;
+            LARGE_INTEGER now;
+            double ms;
+            if (!f.QuadPart) QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&now);
+            ms = (double)(now.QuadPart - s_disp_t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+            if (ms >= 10.0 && InterlockedIncrement(&said) <= 64) {
+                fprintf(stderr, "  [IRQL] tid %ld held DISPATCH %.1f ms, raised at guest 0x%08X\n",
+                        (long)me, ms, s_disp_site);
+                fflush(stderr);
+            }
+        }
+        InterlockedExchange(&s_disp_owner, 0);
+    }
+}
+
+/* RECOMP_DISPATCH_LOCK: 0 off; 1 (default) guest raises, so two guest
+ * threads are never at DISPATCH together -- which is what DirectSound's and
+ * XAPI's critical sections assume; 2 also holds it across the timer thread's
+ * DPC passes. 2 was the first default, and it gave a player lag spikes
+ * often enough to spoil a level (2026-10-02): the timer thread, holding the
+ * lock for a whole DPC pass, ran into something only a thread queued on the
+ * lock could provide, and the two waited each other out to the 250 ms
+ * timeout ("held by tid ... raised from exe+0x0" is the timer thread). At 1,
+ * a DPC takes it only where its own code raises, as on the console.
+ *
+ * Upstream's one-CPU gate (RECOMP_DISPATCH_GATE=1, below) is the same
+ * exclusion built another way. With the gate on, this lock defaults to 0 so
+ * the two never nest in opposite orders; RECOMP_DISPATCH_LOCK set explicitly
+ * still wins (untested together). */
+static int dispatch_lock_level(void)
+{
+    static int lvl = -1;
+    if (lvl < 0) {
+        const char *e = getenv("RECOMP_DISPATCH_LOCK");
+        lvl = e && *e ? atoi(e) : (xbox_DispatchGateOn() ? 0 : 1);
+    }
+    return lvl;
+}
+
+static int dispatch_lock_on(void)
+{
+    return dispatch_lock_level() >= 1;
+}
+
+/* Let go of the lock entirely -- every recursion level -- for a DPC that is
+ * about to wait on something a guest thread provides, and take it back after.
+ * On the console that cannot happen: one processor, so a thread holding a
+ * critical section is not running while a DPC is. Here it is, and when it
+ * then raises it queues behind the DPC that waits for it; each round only
+ * ends when its raise times out. Amped 2: XACT's DPC (0x00318663) entering a
+ * DirectSound critical section held for 62-219 ms, a visible hitch each
+ * time. Returns the depth to restore, 0 if this thread did not own it. */
+int xbox_DispatchLockSuspend(void)
+{
+    LONG me = (LONG)GetCurrentThreadId();
+    int depth;
+    if (s_disp_owner != me)
+        return 0;
+    depth = (int)s_disp_depth;
+    s_disp_depth = 0;
+    s_disp_dpc = 0;
+    InterlockedExchange(&s_disp_owner, 0);
+    return depth;
+}
+
+void xbox_DispatchLockResume(int depth, int dpc)
+{
+    if (depth <= 0)
+        return;
+    if (xbox_DispatchLockAcquire(1000)) {
+        s_disp_depth = depth;
+        if (dpc)
+            s_disp_dpc = 1;
+    }
+}
+
+/* The same for any thread about to block on a contended guest lock (a
+ * critical section) while it holds the dispatch lock, DPC or not. On the
+ * console a thread at DISPATCH_LEVEL never meets a critical section held by
+ * another: one processor, so the owner is not running. Here the owner runs
+ * on another core, and when it next raises it queues behind the waiter, so
+ * the two wait each other out until a raise times out (250 ms, then the
+ * 1000 ms of a DPC hold). Amped 2: XACT's IRQL guard raises at 0x0030E3A3
+ * and then enters a DirectSound critical section; about once an hour its
+ * owner was itself raising, a 1-3 s hitch in a level (2026-12-02 soak:
+ * 2936 ms). Only the blocking wait goes without the lock; the waiter runs no
+ * guest code meanwhile. Returns a cookie for xbox_DispatchLockRetakeAfterWait,
+ * 0 if this thread did not own the lock. RECOMP_CS_KEEP_DISPATCH=1: the old
+ * way. */
+int xbox_DispatchLockDropForWait(void)
+{
+    static int keep = -1;
+    int dpc, depth;
+    if (keep < 0)
+        keep = getenv("RECOMP_CS_KEEP_DISPATCH") != NULL;
+    if (keep || s_disp_owner != (LONG)GetCurrentThreadId())
+        return 0;
+    dpc = s_disp_dpc != 0;
+    depth = xbox_DispatchLockSuspend();
+    if (depth <= 0)
+        return 0;
+    {
+        static volatile LONG said;
+        if (InterlockedIncrement(&said) <= 8) {
+            fprintf(stderr, "  [IRQL] tid %lu lets go of the dispatch lock (depth %d%s) while it"
+                            " waits for a guest lock, raised at guest 0x%08X\n",
+                    (unsigned long)GetCurrentThreadId(), depth, dpc ? ", a DPC" : "", s_disp_site);
+            fflush(stderr);
+        }
+    }
+    return depth * 2 + dpc;
+}
+
+void xbox_DispatchLockRetakeAfterWait(int cookie)
+{
+    if (cookie > 0)
+        xbox_DispatchLockResume(cookie / 2, cookie & 1);
+}
+
+/* The level (see dispatch_lock_level): callers test >= 1 or >= 2. */
+int xbox_DispatchLockEnabled(void)
+{
+    return dispatch_lock_level();
 }
 
 /* Whether this thread is in g_irql_raised_count. The count moves on this
@@ -852,12 +1179,23 @@ static void irql_track_gated(KIRQL old_level, KIRQL new_level, void *ra,
         xbox_IrqSafePoint();
     t_irql_counted = now;
 
+    /* Ours (the dispatch lock, default on) for a raise and a DPC's bracket;
+     * upstream's gate (RECOMP_DISPATCH_GATE=1, opt-in) likewise. An ISR's
+     * bracket (gate == 0, the device level) takes neither: on the console
+     * an ISR preempts DISPATCH-level code. With the gate on the lock is off
+     * unless RECOMP_DISPATCH_LOCK asks for it (dispatch_lock_level). */
+    if (now && gate && dispatch_lock_on())
+        s_disp_held = xbox_DispatchLockAcquire(250);
     if (now && gate && xbox_DispatchGateOn()) {
         gate_enter();
         t_dispatch_gate_held = 1;
     }
     d = now ? InterlockedIncrement(&g_irql_raised_count)
             : InterlockedDecrement(&g_irql_raised_count);
+    if (!now && s_disp_held) {
+        s_disp_held = 0;
+        xbox_DispatchLockRelease();
+    }
     InterlockedIncrement(&s_transitions);
     if (now)
         irql_holder_add(ra);
@@ -1199,6 +1537,7 @@ VOID __stdcall xbox_KeBugCheck(ULONG BugCheckCode)
     /* ExitProcess skips atexit. Guest code calls this, never from inside
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
+    if (g_xbox_flush_logs) g_xbox_flush_logs();
     ExitProcess(BugCheckCode);
 }
 
@@ -1221,6 +1560,7 @@ VOID __stdcall xbox_KeBugCheckEx(
     /* ExitProcess skips atexit. Guest code calls this, never from inside
      * the report's lock, so the summary's list write may take it. */
     xbox_missing_summary("bugcheck");
+    if (g_xbox_flush_logs) g_xbox_flush_logs();
     ExitProcess(BugCheckCode);
 }
 
@@ -1269,6 +1609,7 @@ VOID __stdcall xbox_HalReturnToFirmware(ULONG Routine)
     /* stderr too: the kernel log file is rewritten on every run, so a title
      * that ends itself otherwise leaves no trace in the run's own log. */
     fprintf(stderr, "[EXIT] HalReturnToFirmware routine=%u\n", (unsigned)Routine);
+    if (g_xbox_flush_logs) g_xbox_flush_logs();
     ExitProcess(0);
 }
 
@@ -1276,6 +1617,7 @@ VOID __stdcall xbox_HalInitiateShutdown(void)
 {
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_HAL, "HalInitiateShutdown (exiting)");
     fprintf(stderr, "[EXIT] HalInitiateShutdown\n");
+    if (g_xbox_flush_logs) g_xbox_flush_logs();
     ExitProcess(0);
 }
 
@@ -1476,6 +1818,18 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
         *Result = AV_PACK_HDTV
                 | (AV_STANDARD_NTSC_M << AV_STANDARD_SHIFT)
                 | AV_REFRESH_60Hz;
+        /* The kernel folds the dashboard's video flags into the same word,
+         * in the EEPROM's bit positions, and D3D takes the HD modes it may
+         * use from there: with an HDTV pack, word & 0x000E0000 (480p, 720p,
+         * 1080i; Amped 2 at 0x00322CFE). Without them a title that asks for
+         * 720p fails CreateDevice. Only with RECOMP_VIDEO_MODES. */
+        {
+            LONG modes = xbox_VideoModesFlags();
+            if (modes > 0)
+                *Result |= (ULONG)modes & (XC_VIDEO_FLAGS_WIDESCREEN
+                    | XC_VIDEO_FLAGS_HDTV_720p | XC_VIDEO_FLAGS_HDTV_1080i
+                    | XC_VIDEO_FLAGS_HDTV_480p | XC_VIDEO_FLAGS_LETTERBOX);
+        }
         break;
 
     case AV_OPTION_QUERY_MODE:
@@ -1506,6 +1860,17 @@ VOID __stdcall xbox_AvSendTVEncoderOption(
         g_av_display_mode = Param;
         *Result = 0;
         break;
+
+    case 0x0F: {
+        /* The field being scanned out, alternating every vblank. D3D's vblank
+         * handler counts a vblank (device + 0x1DD8 in Amped 2) only when that
+         * count's parity matches the field, so a constant 0 let it count one
+         * and stop -- and GetOverlayUpdateStatus, which compares that count
+         * with the one UpdateOverlay saw, never said an XMV frame was shown. */
+        extern volatile LONG g_xbox_vblank_count;
+        *Result = (ULONG)g_xbox_vblank_count & 1u;
+        break;
+    }
 
     case AV_OPTION_BLANK_SCREEN:
     case AV_OPTION_MACROVISION_MODE:
@@ -1774,10 +2139,136 @@ ULONGLONG __stdcall xbox_KeQueryInterruptTime(void)
  * ========================================================================= */
 #define XBOX_TSC_HZ 733333333ull
 
+/* The host frame rate (kernel.h). Read once: the pacers ask every frame. */
+#if !defined(_WIN32)
+#include <SDL.h>
+#endif
+int xbox_FrameRateHz(void)
+{
+    static int hz = -1;
+    const char *v;
+
+    if (hz >= 0)
+        return hz;
+    v = getenv("RECOMP_FRAME_RATE");
+    if (getenv("RECOMP_FLIP_NOWAIT")) {
+        hz = 0;
+    } else if (!v || !*v) {
+        hz = 60;
+    } else if (!strcmp(v, "unlimited") || !strcmp(v, "off") || !strcmp(v, "0")) {
+        hz = 0;
+    } else if (!strcmp(v, "display")) {
+#if defined(_WIN32)
+        DEVMODEA dm;
+        ZeroMemory(&dm, sizeof dm);
+        dm.dmSize = sizeof dm;
+        hz = EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm) ? (int)dm.dmDisplayFrequency : 0;
+#else
+        SDL_DisplayMode m;
+        hz = SDL_WasInit(SDL_INIT_VIDEO) && SDL_GetCurrentDisplayMode(0, &m) == 0 ? m.refresh_rate : 0;
+#endif
+        /* 0 or 1 is "the hardware's default" in Windows' answer. */
+        if (hz < 30)
+            hz = 60;
+    } else {
+        hz = atoi(v);
+        if (hz < 30)
+            hz = 30;
+        if (hz > 1000)
+            hz = 1000;
+    }
+    if (hz)
+        fprintf(stderr, "  [PACE] frame rate: %d Hz\n", hz);
+    else
+        fprintf(stderr, "  [PACE] frame rate: unlimited\n");
+    return hz;
+}
+
+/* The display aspect (kernel.h). "21:9" is read as the 64:27 of 2560x1080
+ * screens, since that is what such a monitor is; other W:H as written. */
+double xbox_AspectRatio(double window_aspect)
+{
+    static int mode = -1;                 /* 0 off, 1 fixed, 2 the window's */
+    static double fixed;
+    static volatile double s_window;      /* the presenter's last window shape */
+    double a;
+
+    /* The presenters pass the window's shape on every present; a caller
+     * that doesn't know it (the project's camera patch) passes 0 and gets
+     * the last one. */
+    if (window_aspect > 0)
+        s_window = window_aspect;
+    else
+        window_aspect = s_window;
+    if (mode < 0) {
+        const char *v = getenv("RECOMP_ASPECT");
+        double w = 0, h = 0;
+        mode = 0;
+        if (v && (!strcmp(v, "window") || !strcmp(v, "auto")))
+            mode = 2;
+        else if (v && !strcmp(v, "21:9"))
+            fixed = 64.0 / 27.0, mode = 1;
+        else if (v && sscanf(v, "%lf:%lf", &w, &h) == 2 && w > 0 && h > 0)
+            fixed = w / h, mode = 1;
+        else if (v && *v && (fixed = atof(v)) > 0)
+            mode = 1;
+        if (mode)
+            fprintf(stderr, "  [ASPECT] wide picture: %s\n", mode == 2 ? "the window's shape" : v);
+    }
+    a = mode == 2 ? window_aspect : mode == 1 ? fixed : 0;
+    /* Up to 16:9 is the title's own mode; past 4 (32:9 is 3.56) is a mistake. */
+    if (a < 16.0 / 9.0 + 0.01 || a > 4.0)
+        return 0;
+    return a;
+}
+
+/* RECOMP_CLOCK_TRACE=1: who reads the time stamp counter, and how often.
+ * Every 10 s, the reads per second and the commonest return addresses on the
+ * guest stack (for a leaf like XAPI's QueryPerformanceCounter, its caller).
+ * Answers whether a title advances by measured time or by frames. Off by
+ * default: a hot path. */
+static void tsc_trace(void)
+{
+    enum { SLOTS = 16 };
+    static struct { volatile LONG ra, n; } s_ra[SLOTS];
+    static volatile LONG s_total, s_other;
+    static volatile LONGLONG s_last_ms;
+    uint32_t ra = g_esp ? *(uint32_t *)((uintptr_t)g_xbox_mem_offset + g_esp) : 0;
+    LONGLONG now = (LONGLONG)GetTickCount64();
+    int i;
+
+    InterlockedIncrement(&s_total);
+    for (i = 0; i < SLOTS; i++) {
+        LONG cur = s_ra[i].ra;
+        if (cur == (LONG)ra) { InterlockedIncrement(&s_ra[i].n); break; }
+        if (cur == 0 && InterlockedCompareExchange(&s_ra[i].ra, (LONG)ra, 0) == 0) {
+            InterlockedIncrement(&s_ra[i].n);
+            break;
+        }
+    }
+    if (i == SLOTS)
+        InterlockedIncrement(&s_other);
+    if (!s_last_ms)
+        s_last_ms = now;
+    if (now - s_last_ms >= 10000) {
+        LONGLONG span = now - s_last_ms;
+        s_last_ms = now;
+        fprintf(stderr, "  [CLOCK] %.1f TSC reads/s; by return address:",
+                (double)InterlockedExchange(&s_total, 0) * 1000.0 / (double)span);
+        for (i = 0; i < SLOTS; i++) {
+            LONG n = InterlockedExchange(&s_ra[i].n, 0);
+            if (n)
+                fprintf(stderr, " %08X:%.1f/s", (unsigned)s_ra[i].ra, (double)n * 1000.0 / (double)span);
+        }
+        fprintf(stderr, " other:%.1f/s\n", (double)InterlockedExchange(&s_other, 0) * 1000.0 / (double)span);
+    }
+}
+
 uint64_t xbox_ReadTimeStampCounter(void)
 {
     static LARGE_INTEGER freq;
     static LARGE_INTEGER origin;
+    static int trace = -1;
     LARGE_INTEGER now;
 
     if (freq.QuadPart == 0) {
@@ -1786,6 +2277,10 @@ uint64_t xbox_ReadTimeStampCounter(void)
         if (freq.QuadPart == 0)
             freq.QuadPart = 1;
     }
+    if (trace < 0)
+        trace = getenv("RECOMP_CLOCK_TRACE") != NULL;
+    if (trace)
+        tsc_trace();
     QueryPerformanceCounter(&now);
 
     {
@@ -1799,30 +2294,30 @@ uint64_t xbox_ReadTimeStampCounter(void)
     }
 }
 
-/* =========================================================================
- * x86 port I/O
+/* ============================================================================
+ * Port I/O
  *
- * The lifter turns `in`/`out` into these. The MCPX decodes I/O space: its
- * ACPI/PM block sits at 0x8000 and SMBus at 0xC000, and the kernel exports
- * cover SMBus, so a title touches ports directly only for the odd pin.
+ * The lifter turns `in`/`out` into these: xbox_PortIn((uint16_t)port, size)
+ * and xbox_PortOut((uint16_t)port, value, size), size 1, 2 or 4 bytes (the
+ * prototypes are in templates/runtime/recomp_types.h). Titles reach very few
+ * ports: the MCPX decodes I/O space, its ACPI/PM block sits at 0x8000 and
+ * SMBus at 0xC000, and the kernel exports cover SMBus and PCI configuration,
+ * so what is left is the odd pin the D3D library reads directly.
  *
- * 0x80C0 is the first GPIO register of the ACPI block. Bit 5 is the field pin
- * of the video encoder: D3D's vblank ISR stores !bit5 in [device+0x1DF8], and
- * D3DDevice_GetDisplayFieldStatus reports D3DFIELD_ODD while that is set.
- * Interlaced output alternates fields every vblank, so the pin follows the
- * parity of the vblank count. A constant answer says "odd field" for ever,
- * and the XDK's XMV player only starts its clock on an even one: Burnout 3's
- * EA intro waited on its loading screen indefinitely.
+ * 0x80C0 is the first GPIO register of the ACPI block, and bit 5 there is
+ * the TV encoder's field pin. D3D's vblank handler (0x00322390 in Amped 2)
+ * and its ISR read it to know which field is being scanned (the ISR stores
+ * !bit5 in [device+0x1DF8]), and GetDisplayFieldStatus reports that field.
+ * XMV starts a movie only on an even field, so a pin that never moves keeps
+ * every movie at its first frame (Amped 2; Burnout 3's EA intro waited on its
+ * loading screen indefinitely). It alternates with the vblank count here, as
+ * AvSendTVEncoderOption's field does, so the two agree.
  *
- * The count is xbox_VblankCount, the one vblank count, bumped once per tick
- * by the timer thread. Two regimes follow from it:
- *  - tick-driven (RECOMP_VBLANK=1, once the first vblank is counted): the pin
- *    is the count's parity and holds still between vblanks, however often
- *    it is read;
- *  - no tick (before the first vblank, or the whole run with RECOMP_VBLANK
- *    off): the count is 0, so the pin toggles on every read instead. A
- *    reader waiting for either field still sees it; nothing is implied
- *    about vblank delivery.
+ * Before the first vblank (or with RECOMP_VBLANK off) the count is 0, and
+ * then the pin toggles on every read instead (upstream's answer): a reader
+ * waiting for either field still sees it; nothing is implied about vblank
+ * delivery. Once vblanks run, the pin is the count's parity and holds still
+ * between them, however often it is read.
  *
  * Every other port reads 0 and is logged on first use, once per port.
  * ========================================================================= */
@@ -1842,33 +2337,47 @@ static int port_first_use(uint32_t port, int is_out)
     return i < 32;
 }
 
-uint32_t xbox_PortIn(uint32_t port, int width)
+/* RECOMP_STUB_LOG=1: an unresolved-call stub names itself the first time it
+ * runs (RECOMP_STUB_HIT in recomp_stubs_unresolved.c calls this once per
+ * stub), with the return address on the guest stack -- for a tail jump, the
+ * caller's caller. Here rather than in the generated file, which cannot
+ * include <stdio.h> next to a title's Ghidra-named CRT functions. */
+void xbox_StubHit(uint32_t va, uint32_t ret, uint32_t esp)
 {
-    uint32_t v = 0;
-
-    port &= 0xFFFFu;
-    if (port == 0x80C0u) {
-        static volatile LONG reads;
-        uint32_t n = xbox_VblankCount();
-        if (!n)
-            n = (uint32_t)InterlockedIncrement(&reads);
-        v = (n & 1u) << 5;
-        return v;
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_STUB_LOG");
+        on = e && *e && *e != '0';
     }
-    if (port_first_use(port, 0)) {
-        fprintf(stderr, "  [PORT] in%c 0x%04X -> 0 (not modelled)\n",
-                width == 1 ? 'b' : width == 2 ? 'w' : 'd', port);
-        fflush(stderr);
-    }
-    return v;
+    if (!on)
+        return;
+    fprintf(stderr, "[STUB] unresolved 0x%08X reached, return 0x%08X esp 0x%08X\n",
+            (unsigned)va, (unsigned)ret, (unsigned)esp);
+    fflush(stderr);
 }
 
-void xbox_PortOut(uint32_t port, uint32_t value, int width)
+uint32_t xbox_PortIn(uint16_t port, int size)
 {
-    port &= 0xFFFFu;
+    if (port == 0x80C0) {
+        static volatile LONG reads;
+        uint32_t n = xbox_VblankCount();   /* g_xbox_vblank_count */
+        if (!n)
+            n = (uint32_t)InterlockedIncrement(&reads);
+        return (n & 1u) ? 0x20u : 0u;
+    }
+    if (port_first_use(port, 0)) {
+        fprintf(stderr, "  [PORT] in %d byte(s) from 0x%04X: unmodelled, reads 0\n",
+                size, port);
+        fflush(stderr);
+    }
+    return 0;
+}
+
+void xbox_PortOut(uint16_t port, uint32_t value, int size)
+{
     if (port_first_use(port, 1)) {
-        fprintf(stderr, "  [PORT] out%c 0x%04X = 0x%X (ignored)\n",
-                width == 1 ? 'b' : width == 2 ? 'w' : 'd', port, value);
+        fprintf(stderr, "  [PORT] out %d byte(s) 0x%X to 0x%04X: ignored\n",
+                size, value, port);
         fflush(stderr);
     }
 }

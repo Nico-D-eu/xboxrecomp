@@ -7,6 +7,12 @@
  *   T:\               -> <save_dir>/TitleData/
  *   U:\               -> <save_dir>/UserData/
  *   Z:\               -> <save_dir>/Cache/
+ *   \Device\Harddisk0\Partition1\ -> <hdd_dir>/ (E:, UDATA and TDATA)
+ *
+ * RECOMP_SAVE_DIR replaces save_dir and RECOMP_HDD_DIR replaces hdd_dir,
+ * which is the game dir unless set. Together they give a run a console's
+ * writable storage of its own -- saves, caches, partition images -- so a test
+ * run can never change the player's saves.
  *
  * The Win32 build emits UTF-16 paths (for CreateFileW); the Linux build
  * emits UTF-8 paths with '/' separators (for open()).
@@ -21,6 +27,11 @@
 /* A project may set this to watch every guest path the kernel translates (for
  * example to print who opened a file). NULL by default. */
 void (*g_xbox_path_hook)(const char *xbox_path) = NULL;
+
+/* The project's replacement for the video overlay's picture (kernel.h).
+ * Kept here beside the path hook, so it exists whichever renderer is
+ * built. NULL by default. */
+const XboxOverlaySource *volatile g_xbox_overlay_source = NULL;
 
 /*
  * Helper: check if an ANSI string starts with a prefix (case-insensitive).
@@ -39,11 +50,16 @@ static int match_prefix(const char* path, const char* prefix)
 }
 
 /* A device-path translation rule, shared by both backends. */
+#define TO_GAME 0
+#define TO_SAVE 1
+#define TO_HDD  2
+#define TO_USER 3
 typedef struct {
     const char* prefix;     /* Xbox path prefix (backslash form)         */
-    int         to_save;    /* 1 = under save_dir, 0 = under game_dir,
-                               2 = under the user-data root (save_dir, or
-                               RECOMP_SAVE_DIR when set)                  */
+    int         to_save;    /* TO_GAME (game_dir), TO_SAVE (save_dir),
+                               TO_HDD (hdd_dir: E:, the game dir unless
+                               RECOMP_HDD_DIR), or TO_USER (the user-data
+                               root, see user_rules_on)                   */
     const char* sub_win;    /* sub-directory, Win32 backslash form       */
     const char* sub_posix;  /* sub-directory, POSIX slash form           */
 } path_rule;
@@ -56,11 +72,11 @@ static const path_rule s_rules[] = {
      * save in the game dir, shared by all runs and all save dirs: a fresh
      * XDG_DATA_HOME still saw the last run's save game. Listed first so they
      * win over Partition1; no trailing separator, the title opens the bare
-     * directories too. RECOMP_SAVE_DIR moves just these (to_save 2), so a
-     * scripted run can start from an empty save without touching the rest of
-     * the save dir (partition images, caches). */
-    { "\\Device\\Harddisk0\\Partition1\\UDATA", 2, "\\UDATA",  "/UDATA"      },
-    { "\\Device\\Harddisk0\\Partition1\\TDATA", 2, "\\TDATA",  "/TDATA"      },
+     * directories too. Upstream's layout, opt-in here (RECOMP_USER_DATA_IN_SAVE_DIR=1, see
+     * user_rules_on): off, the Partition1 rule takes these too and they stay
+     * in the hdd dir with the player's existing saves. */
+    { "\\Device\\Harddisk0\\Partition1\\UDATA", TO_USER, "\\UDATA",  "/UDATA"      },
+    { "\\Device\\Harddisk0\\Partition1\\TDATA", TO_USER, "\\TDATA",  "/TDATA"      },
     /* E:\CACHE is the title's own scratch on the console's hard disk, and it
      * writes there: Burnout 3 opens CACHE\LocalCache00.bin and
      * LocalCache08.bin with FILE_OPEN_IF. Under the Partition1 rule below
@@ -78,8 +94,12 @@ static const path_rule s_rules[] = {
      * through Partition1 (Wreckless links \??\Z: to Partition1\ and loads
      * everything through z:\, see resolve_symlink), and those live in the
      * game dir. So only the directories a title writes move, one rule each. */
-    { "\\Device\\Harddisk0\\Partition1\\CACHE", 2, "\\TitleCache","/TitleCache" },
-    { "\\Device\\Harddisk0\\Partition1\\",    0, NULL,         NULL          },
+    { "\\Device\\Harddisk0\\Partition1\\CACHE", TO_USER, "\\TitleCache","/TitleCache" },
+    /* E:, the game and save partition: UDATA and TDATA. The game dir unless
+     * RECOMP_HDD_DIR moves it. */
+    { "\\Device\\Harddisk0\\Partition1\\",    TO_HDD, NULL,    NULL          },
+    /* The bare device, for a title that opens the volume itself (upstream #291). */
+    { "\\Device\\CdRom0",                     TO_GAME, NULL,   NULL          },
     /* The rest of the disk. Partition 0 is the whole raw device, 2 holds
      * system data, and 3-5 are the per-title caches behind X:, Y: and Z:.
      * Without these the path layer reported "Unrecognized Xbox path" and
@@ -121,10 +141,29 @@ static const path_rule s_rules[] = {
  * separator, since a title opens the bare directories too, so they stop at
  * one: otherwise Partition1\UDATAx would be taken for Partition1\UDATA\x,
  * and an asset such as Partition1\cached.dat would move to the cache. */
+/* RECOMP_USER_DATA_IN_SAVE_DIR=1: upstream's layout, UDATA, TDATA and CACHE
+ * under the save dir (the user-data root) instead of E:'s directory. Opt-in:
+ * by default E: keeps everything (hdd dir, the game dir unless
+ * RECOMP_HDD_DIR), which is where existing Amped 2 saves live, and a run
+ * that wants its own saves sets RECOMP_HDD_DIR and RECOMP_SAVE_DIR. Off, the
+ * TO_USER rules match nothing and the Partition1 rule takes those paths. */
+static int user_rules_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_USER_DATA_IN_SAVE_DIR");
+        on = e && atoi(e) != 0;
+    }
+    return on;
+}
+
 static int rule_match(const char* path, const path_rule* r)
 {
-    int skip = match_prefix(path, r->prefix);
-    if (skip && r->to_save == 2 && path[skip] && path[skip] != '\\')
+    int skip;
+    if (r->to_save == TO_USER && !user_rules_on())
+        return 0;
+    skip = match_prefix(path, r->prefix);
+    if (skip && r->to_save == TO_USER && path[skip] && path[skip] != '\\')
         return 0;
     return skip;
 }
@@ -138,7 +177,7 @@ static int rule_match(const char* path, const path_rule* r)
  * into the game files that its rule exists to stop. */
 static int s_user_in_game[2];
 
-/* The root a to_save 2 rule maps under. By the whole name: TitleCache
+/* The root a TO_USER rule maps under. By the whole name: TitleCache
  * starts with the same letter as TDATA and must not follow its saves. */
 #define USER_RULE_DIR(r)                                                    \
     ((strcmp((r)->sub_posix, "/UDATA") == 0 && s_user_in_game[0]) ||        \
@@ -214,6 +253,24 @@ static int resolve_symlink(const char* xbox_path, char* out, size_t out_size)
             return 1;           /* the target is somewhere we can place */
     }
     return 0;
+}
+
+/*
+ * Is this a path on the disc (\Device\CdRom0\, D:\, or a drive letter the
+ * title linked there)? The disc is read-only media, which the host copy of
+ * its files is not; kernel_file.c opens these read-only whatever access the
+ * title asked for.
+ */
+int xbox_path_is_disc(const char* xbox_path)
+{
+    char linked[512];
+    if (!xbox_path)
+        return 0;
+    if (resolve_symlink(xbox_path, linked, sizeof(linked)))
+        xbox_path = linked;
+    return match_prefix(xbox_path, "\\Device\\CdRom0\\")
+        || match_prefix(xbox_path, "D:\\")
+        || match_prefix(xbox_path, "\\??\\D:\\");
 }
 
 /* ======================================================================== */
@@ -367,8 +424,9 @@ int xbox_path_tree(const char *xbox_path)
 
     for (i = 0; i < PATH_RULE_COUNT; i++) {
         if (rule_match(p, &s_rules[i]))
-            return s_rules[i].to_save == 2 ? XBOX_TREE_USER
-                 : s_rules[i].to_save     ? XBOX_TREE_HDD : XBOX_TREE_GAME;
+            return s_rules[i].to_save == TO_USER ? XBOX_TREE_USER
+                 : s_rules[i].to_save == TO_SAVE ? XBOX_TREE_HDD
+                 : XBOX_TREE_GAME;          /* TO_HDD: E:, a game-side tree */
     }
     return XBOX_TREE_UNKNOWN;
 }
@@ -381,6 +439,7 @@ int xbox_path_tree(const char *xbox_path)
 
 static WCHAR s_game_dir[MAX_PATH];
 static WCHAR s_save_dir[MAX_PATH];
+static WCHAR s_hdd_dir[MAX_PATH];    /* E: (TO_HDD): game dir, or RECOMP_HDD_DIR */
 static WCHAR s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
 static BOOL  s_initialized = FALSE;
 
@@ -418,6 +477,11 @@ static BOOL xbox_partition_device_path(const char *xbox_path, WCHAR *out, DWORD 
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
     WCHAR save_base[MAX_PATH];
+    const char *env_save = getenv("RECOMP_SAVE_DIR");
+    const char *env_hdd = getenv("RECOMP_HDD_DIR");
+
+    if (env_save && *env_save)
+        save_dir = env_save;
 
     /* The fallbacks used to name Burnout 3 specifically, so any other title
      * that passed NULL silently pointed its game dir and its saves at another
@@ -449,6 +513,18 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     len = wcslen(s_save_dir);
     if (len > 0 && s_save_dir[len - 1] == L'\\')
         s_save_dir[len - 1] = L'\0';
+
+    if (env_hdd && *env_hdd) {
+        MultiByteToWideChar(CP_UTF8, 0, env_hdd, -1, s_hdd_dir, MAX_PATH);
+        len = wcslen(s_hdd_dir);
+        if (len > 0 && s_hdd_dir[len - 1] == L'\\')
+            s_hdd_dir[len - 1] = L'\0';
+        /* An empty one is a console with nothing saved yet; the title makes
+         * UDATA and TDATA itself, but only inside a directory that exists. */
+        SHCreateDirectoryExW(NULL, s_hdd_dir, NULL);
+    } else {
+        wcscpy_s(s_hdd_dir, MAX_PATH, s_game_dir);
+    }
 
     /* Absolute, because SHCreateDirectoryExW below only accepts a fully
      * qualified path: handed the relative "saves" a host passes, it fails with
@@ -559,6 +635,9 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
     s_initialized = TRUE;
     xbox_log(XBOX_LOG_INFO, XBOX_LOG_PATH, "Path init: game=%S, save=%S, user data=%S",
              s_game_dir, s_save_dir, s_user_dir);
+    /* Always printed: where a run keeps its saves is the first thing to check
+     * when a run's progress (or a test's) turns up somewhere unexpected. */
+    fprintf(stderr, "  [PATH] saves: hdd=%S storage=%S\n", s_hdd_dir, s_save_dir);
 }
 
 /* The host path the last translation produced.
@@ -606,8 +685,9 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         skip = rule_match(xbox_path, &s_rules[i]);
         if (skip) {
             remainder = xbox_path + skip;
-            base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
-                      : s_rules[i].to_save     ? s_save_dir : s_game_dir;
+            base_dir  = s_rules[i].to_save == TO_USER ? USER_RULE_DIR(&s_rules[i])
+                      : s_rules[i].to_save == TO_SAVE ? s_save_dir
+                      : s_rules[i].to_save == TO_HDD  ? s_hdd_dir : s_game_dir;
             sub_dir   = s_rules[i].sub_win;
             goto translate;
         }
@@ -654,6 +734,58 @@ translate:
                 host_path_buf[--n] = L'\0';
         }
 
+        /* RECOMP_OVERLAY_DIR: a file there at the same relative path as one
+         * in the game dir is used instead -- a modded archive, a replaced
+         * texture -- without touching the game dir. Read-only media paths
+         * only (base_dir is the game dir); saves and caches stay as they
+         * are. Directory listings are not merged.
+         *
+         * Several directories, separated by ';', are searched in order and
+         * the first that has the file wins -- mod packs by priority. Ones
+         * that are not directories are left out. */
+        if (base_dir == s_game_dir && !sub_dir && remainder[0]) {
+#define OVERLAY_MAX 16
+            static WCHAR overlay[OVERLAY_MAX][MAX_PATH];
+            static int n_overlay = -1;              /* -1 unread */
+            int k;
+            if (n_overlay < 0) {
+                const char *e = getenv("RECOMP_OVERLAY_DIR");
+                n_overlay = 0;
+                while (e && *e && n_overlay < OVERLAY_MAX) {
+                    const char *end = strchr(e, ';');
+                    size_t len = end ? (size_t)(end - e) : strlen(e);
+                    char one[MAX_PATH];
+                    DWORD a;
+                    if (len && len < MAX_PATH) {
+                        memcpy(one, e, len);
+                        one[len] = 0;
+                        MultiByteToWideChar(CP_UTF8, 0, one, -1,
+                                            overlay[n_overlay], MAX_PATH);
+                        a = GetFileAttributesW(overlay[n_overlay]);
+                        fprintf(stderr, "  [PATH] overlay %S %s\n", overlay[n_overlay],
+                                a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)
+                                    ? "on" : "(not a directory, off)");
+                        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY))
+                            n_overlay++;
+                    }
+                    e = end ? end + 1 : NULL;
+                }
+                fflush(stderr);
+            }
+            for (k = 0; k < n_overlay; k++) {
+                WCHAR cand[MAX_PATH];
+                DWORD a;
+                swprintf_s(cand, MAX_PATH, L"%s\\%s", overlay[k], remainder_wide);
+                a = GetFileAttributesW(cand);
+                if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+                    wcsncpy_s(host_path_buf, buf_size, cand, _TRUNCATE);
+                    fprintf(stderr, "  [PATH] %s -> overlay %d\n", xbox_path, k);
+                    fflush(stderr);
+                    break;
+                }
+            }
+        }
+
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %S", xbox_path, host_path_buf);
         xbox_remember_host_path(host_path_buf);
         return TRUE;
@@ -670,9 +802,72 @@ translate:
 #include <sys/types.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <strings.h>
+
+/* FATX ignores case, as NTFS does, and a POSIX file system does not. A title
+ * that writes z:\guipackages\x and later opens z:\GuiPackages\X (Amped 2's
+ * GUI package cache) expects the same file, and so does every asset path
+ * whose case differs from the extracted disc. So a path that does not exist
+ * as spelled has each component of its guest part, from base_len on, looked
+ * up in its directory ignoring case. The first component with no match ends
+ * the walk, so a file about to be created keeps the title's spelling. The
+ * base directory is the host's and is left as it is. An existing path costs
+ * one stat. */
+static void fold_case(char *path, size_t base_len)
+{
+    struct stat st;
+    char *p = path + base_len;
+
+    if (stat(path, &st) == 0)
+        return;
+    while (*p) {
+        char *end, saved = 0;
+
+        while (*p == '/')
+            p++;
+        if (!*p || p == path)
+            return;
+        end = strchr(p, '/');
+        if (end) {
+            saved = *end;
+            *end = '\0';
+        }
+        if (stat(path, &st) != 0) {
+            size_t len = strlen(p);
+            int found = 0;
+            DIR *d;
+
+            p[-1] = '\0';                       /* the parent directory */
+            d = opendir(path[0] ? path : "/");
+            p[-1] = '/';
+            if (d) {
+                struct dirent *e;
+                while ((e = readdir(d)) != NULL) {
+                    if (strlen(e->d_name) == len && strcasecmp(e->d_name, p) == 0) {
+                        memcpy(p, e->d_name, len);
+                        found = 1;
+                        break;
+                    }
+                }
+                closedir(d);
+            }
+            if (!found) {
+                if (end)
+                    *end = saved;
+                return;
+            }
+        }
+        if (!end)
+            return;
+        *end = saved;
+        p = end + 1;
+    }
+}
 
 static char s_game_dir[MAX_PATH];
 static char s_save_dir[MAX_PATH];
+static char s_hdd_dir[MAX_PATH];
 static char s_user_dir[MAX_PATH];   /* UDATA/TDATA/TitleCache root: s_save_dir or RECOMP_SAVE_DIR */
 static BOOL s_initialized = FALSE;
 
@@ -707,6 +902,12 @@ static void mkdir_p(const char* path)
 
 void xbox_path_init(const char* game_dir, const char* save_dir)
 {
+    const char* env_save = getenv("RECOMP_SAVE_DIR");
+    const char* env_hdd = getenv("RECOMP_HDD_DIR");
+
+    if (env_save && *env_save)
+        save_dir = env_save;
+
     if (game_dir) {
         snprintf(s_game_dir, sizeof(s_game_dir), "%s", game_dir);
     } else {
@@ -733,6 +934,14 @@ void xbox_path_init(const char* game_dir, const char* save_dir)
 
     strip_trailing_slash(s_game_dir);
     strip_trailing_slash(s_save_dir);
+
+    if (env_hdd && *env_hdd) {
+        snprintf(s_hdd_dir, sizeof(s_hdd_dir), "%s", env_hdd);
+        strip_trailing_slash(s_hdd_dir);
+        mkdir_p(s_hdd_dir);
+    } else {
+        snprintf(s_hdd_dir, sizeof(s_hdd_dir), "%s", s_game_dir);
+    }
 
     /* The save-side directories and the partition device images, as the
      * Win32 backend makes them. Without Partition0.img a title's
@@ -850,8 +1059,9 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
         skip = rule_match(xbox_path, &s_rules[i]);
         if (skip) {
             remainder = xbox_path + skip;
-            base_dir  = s_rules[i].to_save == 2 ? USER_RULE_DIR(&s_rules[i])
-                      : s_rules[i].to_save     ? s_save_dir : s_game_dir;
+            base_dir  = s_rules[i].to_save == TO_USER ? USER_RULE_DIR(&s_rules[i])
+                      : s_rules[i].to_save == TO_SAVE ? s_save_dir
+                      : s_rules[i].to_save == TO_HDD  ? s_hdd_dir : s_game_dir;
             sub_dir   = s_rules[i].sub_posix;
             goto translate;
         }
@@ -865,6 +1075,10 @@ BOOL xbox_translate_path(const char* xbox_path, xbox_host_char* host_path_buf, D
     return TRUE;
 
 translate:
+    /* The project's hook sees every game path, as on Windows (a movie pack
+     * needs to know which movie is being opened). */
+    if (g_xbox_path_hook)
+        g_xbox_path_hook(xbox_path);
     {
         char remainder_posix[MAX_PATH];
         snprintf(remainder_posix, sizeof(remainder_posix), "%s", remainder);
@@ -889,6 +1103,55 @@ translate:
             size_t n = strlen(host_path_buf);
             while (n > 1 && host_path_buf[n - 1] == '/')
                 host_path_buf[--n] = '\0';
+        }
+        fold_case(host_path_buf, strlen(base_dir) + (sub_dir ? strlen(sub_dir) : 0));
+
+        /* RECOMP_OVERLAY_DIR, as the Win32 backend reads it: ';'-separated
+         * directories searched in order for a file at the same relative
+         * path as one in the game dir; the first that has it wins. Game
+         * media only, not saves or caches; listings are not merged. Case is
+         * folded inside each overlay as in the game dir. */
+        if (base_dir == s_game_dir && !sub_dir && remainder_posix[0]) {
+#define OVERLAY_MAX 16
+            static char overlay[OVERLAY_MAX][MAX_PATH];
+            static int n_overlay = -1;              /* -1 unread */
+            int k;
+            if (n_overlay < 0) {
+                const char *e = getenv("RECOMP_OVERLAY_DIR");
+                n_overlay = 0;
+                while (e && *e && n_overlay < OVERLAY_MAX) {
+                    const char *end = strchr(e, ';');
+                    size_t len = end ? (size_t)(end - e) : strlen(e);
+                    struct stat st;
+                    if (len && len < MAX_PATH) {
+                        int dir;
+                        memcpy(overlay[n_overlay], e, len);
+                        overlay[n_overlay][len] = 0;
+                        strip_trailing_slash(overlay[n_overlay]);
+                        dir = stat(overlay[n_overlay], &st) == 0 && S_ISDIR(st.st_mode);
+                        fprintf(stderr, "  [PATH] overlay %s %s\n", overlay[n_overlay],
+                                dir ? "on" : "(not a directory, off)");
+                        if (dir)
+                            n_overlay++;
+                    }
+                    e = end ? end + 1 : NULL;
+                }
+                fflush(stderr);
+            }
+            for (k = 0; k < n_overlay; k++) {
+                char cand[MAX_PATH];
+                struct stat st;
+                if (snprintf(cand, sizeof cand, "%s/%s", overlay[k], remainder_posix)
+                        >= (int)sizeof cand)
+                    continue;
+                fold_case(cand, strlen(overlay[k]));
+                if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                    snprintf(host_path_buf, buf_size, "%s", cand);
+                    fprintf(stderr, "  [PATH] %s -> overlay %d\n", xbox_path, k);
+                    fflush(stderr);
+                    break;
+                }
+            }
         }
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);

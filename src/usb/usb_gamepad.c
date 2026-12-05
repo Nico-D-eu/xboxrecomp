@@ -57,6 +57,15 @@ static uint8_t s_configuration[USB_GAMEPAD_MAX];
 uint8_t usb_gamepad_address(int pad) { return s_address[pad & 3]; }
 int usb_gamepad_configured(int pad) { return s_configuration[pad & 3] != 0; }
 
+/* A bus reset on the pad's port: back to the default address, unconfigured,
+ * as a device is after one. ohci.c calls it when several pads share the bus
+ * and the driver re-enumerates one; declared there, not in usb_gamepad.h. */
+void usb_gamepad_port_reset(int pad)
+{
+    s_address[pad & 3] = 0;
+    s_configuration[pad & 3] = 0;
+}
+
 /* ---- control transfers ------------------------------------------------- */
 
 #define REQ_GET_STATUS         0x00
@@ -240,11 +249,54 @@ int usb_gamepad_control(int pad, const UsbSetup *setup, uint8_t *out, int max)
  *
  * Bit values are the Xbox digital button mask: 0x01/02/04/08 dpad
  * up/down/left/right, 0x10 Start, 0x20 Back, 0x40/0x80 thumb clicks.
+ * Bits 8..15 press the analog buttons fully, in report order: 0x100 A,
+ * 0x200 B, 0x400 X, 0x800 Y, 0x1000 Black, 0x2000 White, 0x4000/0x8000 the
+ * left/right triggers. A menu that confirms with A rather than Start could
+ * not be walked through before.
  *
  * This is a bring-up probe and nothing else. It is off unless the variable
  * is set, and a real pad on the host is always the better input.
  */
-static uint8_t synthetic_buttons(void)
+/* The pad's output report: rumble. Six bytes -- report id 0, length 6, then
+ * the left (low-frequency) and right (high-frequency) motor speeds as 16-bit
+ * little-endian values -- passed to the host pad. RECOMP_RUMBLE=0 turns it
+ * off. Sent only when it changes: the title repeats it every frame or so,
+ * and a host call per report is wasted work.
+ *
+ * Pad n's report drives host pad n (upstream forwarded it per pad from
+ * ohci.c; this keeps the change filter and the diagnostic line). ohci.c
+ * calls it; declared there. */
+void usb_gamepad_output(int pad, const uint8_t *r, int len)
+{
+    static int on = -1;
+    static XBOX_VIBRATION last[USB_GAMEPAD_MAX] = {
+        { 0xFFFF, 0xFFFF }, { 0xFFFF, 0xFFFF }, { 0xFFFF, 0xFFFF }, { 0xFFFF, 0xFFFF }
+    };
+    XBOX_VIBRATION v;
+
+    if (on < 0) {
+        const char *e = getenv("RECOMP_RUMBLE");
+        on = !(e && *e == '0');
+    }
+    pad &= USB_GAMEPAD_MAX - 1;
+    if (!on || len < 6 || r[1] < 6)
+        return;
+    v.wLeftMotorSpeed  = (WORD)(r[2] | (r[3] << 8));
+    v.wRightMotorSpeed = (WORD)(r[4] | (r[5] << 8));
+    if (v.wLeftMotorSpeed == last[pad].wLeftMotorSpeed
+            && v.wRightMotorSpeed == last[pad].wRightMotorSpeed)
+        return;
+    last[pad] = v;
+    xbox_InputSetState((DWORD)pad, &v);
+    if (getenv("RECOMP_INPUT_DIAG"))
+        fprintf(stderr, "  [INPUT] rumble pad %d %u / %u\n", pad,
+                (unsigned)v.wLeftMotorSpeed, (unsigned)v.wRightMotorSpeed);
+}
+
+/* Reports handed to the title, for RECOMP_INPUT_DIAG (ohci.c prints it). */
+unsigned long s_reports;
+
+static unsigned synthetic_buttons(void)
 {
     static int      configured = -1;
     static unsigned mask, period_ms, hold_ms;
@@ -256,7 +308,7 @@ static uint8_t synthetic_buttons(void)
         configured = 0;
         if (spec && *spec) {
             char *end;
-            mask = (unsigned)strtoul(spec, &end, 0) & 0xFFu;
+            mask = (unsigned)strtoul(spec, &end, 0) & 0xFFFFu;
             period_ms = (*end == ',') ? (unsigned)strtoul(end + 1, &end, 0)
                                       : 2000u;
             hold_ms   = (*end == ',') ? (unsigned)strtoul(end + 1, &end, 0)
@@ -266,17 +318,71 @@ static uint8_t synthetic_buttons(void)
             if (mask) {
                 configured = 1;
                 t0 = (unsigned long)GetTickCount();
-                fprintf(stderr, "  PAD: synthesising button mask 0x%02X for "
+                fprintf(stderr, "  PAD: synthesising button mask 0x%04X for "
                         "%u ms every %u ms\n", mask, hold_ms, period_ms);
                 fflush(stderr);
             }
         }
     }
+    /* RECOMP_PAD_SCRIPT="ms:mask[:hold],...": at ms after the first poll,
+     * hold mask for hold ms (default 200). A mask of 0 is a quiet spell:
+     * RECOMP_PAD_PRESS's pulses are held off for it. Outside the script's
+     * entries the pulses run as usual, so a run can be walked to a menu by
+     * the pulses, steered there by the script, and carried on after. Bits
+     * 16-19 push the left stick fully down, up, left and right.
+     *
+     * Upstream's named form ("40000:start,44000:a+down:400", p2- prefixes,
+     * @file) shares the variable: an entry whose mask does not start with a
+     * digit is left to pad_script_parse() below, so the two can be mixed. */
+    {
+        static int nscript = -1;
+        static struct { unsigned long at, hold; unsigned mask; } script[64];
+        static unsigned long s0;
+        int i;
+        if (nscript < 0) {
+            const char *p = getenv("RECOMP_PAD_SCRIPT");
+            nscript = 0;
+            while (p && *p && nscript < 64) {
+                char *end;
+                const char *m;
+                script[nscript].at = strtoul(p, &end, 0);
+                if (*end != ':')
+                    break;
+                for (m = end + 1; *m == ' ' || *m == '\t'; m++)
+                    ;
+                if (!isdigit((unsigned char)*m)) {
+                    /* A named step: upstream's parser's. */
+                    p = strchr(m, ',');
+                    if (p)
+                        p++;
+                    continue;
+                }
+                script[nscript].mask = (unsigned)strtoul(end + 1, &end, 0) & 0xFFFFFu;
+                script[nscript].hold = (*end == ':') ? strtoul(end + 1, &end, 0) : 200u;
+                nscript++;
+                p = (*end == ',') ? end + 1 : NULL;
+            }
+            s0 = (unsigned long)GetTickCount();
+            if (nscript)
+                fprintf(stderr, "  PAD: script of %d steps\n", nscript);
+        }
+        int quiet = 0;
+        now = (unsigned long)GetTickCount();
+        for (i = 0; i < nscript; i++) {
+            if (now - s0 >= script[i].at && now - s0 < script[i].at + script[i].hold) {
+                if (script[i].mask)
+                    return script[i].mask;     /* a press wins over a quiet spell */
+                quiet = 1;
+            }
+        }
+        if (quiet)
+            return 0;
+    }
     if (!configured)
         return 0;
     now = (unsigned long)GetTickCount();
     phase = (now - t0) % period_ms;
-    return (uint8_t)((phase < hold_ms) ? mask : 0u);
+    return (phase < hold_ms) ? mask : 0u;
 }
 
 /* A scripted pad, for driving a title through its menus with nobody at it.
@@ -320,6 +426,11 @@ typedef struct {
 
 static PadStep s_script[PAD_SCRIPT_MAX];
 static int     s_script_len = -1;
+/* Set while the inline RECOMP_PAD_SCRIPT is parsed: its numeric
+ * "ms:mask[:hold]" steps for pad 0 are synthetic_buttons()'s (quiet spells
+ * and all), so this parser leaves them alone. In a script file or a
+ * RECOMP_PAD_LIVE line a numeric mask is taken here, with the same bits. */
+static int     s_numeric_elsewhere;
 
 static int same_word(const char *a, const char *b, size_t n)
 {
@@ -371,6 +482,7 @@ static void pad_script_parse(const char *text)
         PadStep st;
         char *end;
         const char *b;
+        int prefixed = 0;
 
         while (*p == ',' || *p == ' ' || *p == '\r' || *p == '\n' || *p == '\t')
             p++;
@@ -389,15 +501,40 @@ static void pad_script_parse(const char *text)
             && b[2] == '-') {
             st.pad = (uint8_t)(b[1] - '1');
             b += 3;
+            prefixed = 1;
         }
-        for (;;) {
-            size_t n = strcspn(b, "+:,\r\n ");
-            if (!pad_button_bits(b, n, &st.digital, &st.analog, &st.stick))
-                fprintf(stderr, "  PAD: unknown button \"%.*s\"\n", (int)n, b);
-            b += n;
-            if (*b != '+')
-                break;
+        while (*b == ' ' || *b == '\t')
             b++;
+        if (isdigit((unsigned char)*b)) {
+            /* The numeric mask of RECOMP_PAD_PRESS: bits 0-7 the digital
+             * byte, 8-15 the analog buttons, 16-19 the left stick down, up,
+             * left, right. Default hold 200 ms, as synthetic_buttons() has. */
+            char *e2;
+            unsigned long m = strtoul(b, &e2, 0);
+            b = e2;
+            if (s_numeric_elsewhere && !prefixed) {
+                while (*b && *b != ',' && *b != '\r' && *b != '\n')
+                    b++;
+                p = b;
+                continue;
+            }
+            st.hold_ms = 200;
+            st.digital = (uint8_t)(m & 0xFFu);
+            st.analog  = (uint8_t)((m >> 8) & 0xFFu);
+            if (m & 0x10000u) st.stick |= 0x08;
+            if (m & 0x20000u) st.stick |= 0x04;
+            if (m & 0x40000u) st.stick |= 0x01;
+            if (m & 0x80000u) st.stick |= 0x02;
+        } else {
+            for (;;) {
+                size_t n = strcspn(b, "+:,\r\n ");
+                if (!pad_button_bits(b, n, &st.digital, &st.analog, &st.stick))
+                    fprintf(stderr, "  PAD: unknown button \"%.*s\"\n", (int)n, b);
+                b += n;
+                if (*b != '+')
+                    break;
+                b++;
+            }
         }
         if (*b == ':')
             st.hold_ms = strtoul(b + 1, (char **)&b, 0);
@@ -426,10 +563,15 @@ static void pad_script_load(void)
         buf[n] = 0;
         pad_script_parse(buf);
     } else {
+        s_numeric_elsewhere = 1;
         pad_script_parse(spec);
+        s_numeric_elsewhere = 0;
     }
-    fprintf(stderr, "  PAD: script of %d step(s)\n", s_script_len);
-    fflush(stderr);
+    /* A purely numeric script has said so already (synthetic_buttons). */
+    if (s_script_len) {
+        fprintf(stderr, "  PAD: script of %d step(s)\n", s_script_len);
+        fflush(stderr);
+    }
 }
 
 /* Drop steps that have finished, so a long live session never fills up. */
@@ -560,11 +702,13 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
     const XBOX_GAMEPAD *g;
-    uint8_t synth = synthetic_buttons();
+    unsigned synth_all = synthetic_buttons();
+    uint8_t synth;
     int i;
 
     if (max < 20)
         return 0;
+    s_reports++;
     memset(out, 0, 20);
     out[0] = 0;
     out[1] = 20;
@@ -594,39 +738,61 @@ int usb_gamepad_report(int pad, uint8_t *out, int max)
                 XBOX_INPUT_STATE probe;
                 DWORD rc = xbox_InputGetState(0, &probe);
                 last = now;
+                static unsigned long last_reports;
                 fprintf(stderr, "  [INPUT] kbd_env=%d window_has_RETURN=%d "
-                        "InputGetState=%lu buttons=0x%04X\n",
+                        "InputGetState=%lu buttons=0x%04X A=%u LX=%d; "
+                        "%lu reports to the title in the last second\n",
                         getenv("RECOMP_KEYBOARD") ? 1 : 0,
                         xbox_FramebufferKeyDown(0x0D),
                         (unsigned long)rc,
-                        rc == 0 ? probe.Gamepad.wButtons : 0);
+                        rc == 0 ? probe.Gamepad.wButtons : 0,
+                        rc == 0 ? probe.Gamepad.bAnalogButtons[0] : 0,
+                        rc == 0 ? probe.Gamepad.sThumbLX : 0,
+                        s_reports - last_reports);
+                last_reports = s_reports;
                 fflush(stderr);
             }
         }
     }
 
-    /* The synthetic press and the host pad drive pad n from host pad n. */
+    /* The synthetic press and the host pad drive pad n from host pad n:
+     * RECOMP_PAD_PRESS and the numeric RECOMP_PAD_SCRIPT steps are pad 0's
+     * (the "p2-" named steps reach the others through pad_script_apply). */
     if (pad != 0)
-        synth = 0;
+        synth_all = 0;
+    synth = (uint8_t)(synth_all & 0xFFu);
     if (xbox_InputGetState((DWORD)pad, &state) != 0) {
         out[2] = synth;
-        pad_script_apply(pad, out);
-        return 20;
+        for (i = 0; i < 8; i++)
+            if (synth_all & (0x100u << i))
+                out[4 + i] = 0xFF;
+        state.Gamepad.sThumbLX = state.Gamepad.sThumbLY = 0;
+        goto stick;
     }
 
     g = &state.Gamepad;
     out[2] = (uint8_t)((g->wButtons & 0xFF) | synth);
     out[3] = (uint8_t)((g->wButtons >> 8) & 0xFF);
     for (i = 0; i < 8; i++)
-        out[4 + i] = g->bAnalogButtons[i];
-    out[12] = (uint8_t)(g->sThumbLX & 0xFF);
-    out[13] = (uint8_t)((g->sThumbLX >> 8) & 0xFF);
-    out[14] = (uint8_t)(g->sThumbLY & 0xFF);
-    out[15] = (uint8_t)((g->sThumbLY >> 8) & 0xFF);
+        out[4 + i] = (synth_all & (0x100u << i)) ? 0xFF : g->bAnalogButtons[i];
     out[16] = (uint8_t)(g->sThumbRX & 0xFF);
     out[17] = (uint8_t)((g->sThumbRX >> 8) & 0xFF);
     out[18] = (uint8_t)(g->sThumbRY & 0xFF);
     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
+stick:
+    {
+        int lx = state.Gamepad.sThumbLX, ly = state.Gamepad.sThumbLY;
+        if (synth_all & 0x10000u) ly = -32767;
+        if (synth_all & 0x20000u) ly = 32767;
+        if (synth_all & 0x40000u) lx = -32767;
+        if (synth_all & 0x80000u) lx = 32767;
+        out[12] = (uint8_t)(lx & 0xFF);
+        out[13] = (uint8_t)((lx >> 8) & 0xFF);
+        out[14] = (uint8_t)(ly & 0xFF);
+        out[15] = (uint8_t)((ly >> 8) & 0xFF);
+    }
+    /* The named script and RECOMP_PAD_LIVE go on top of everything. */
     pad_script_apply(pad, out);
     return 20;
 }
+

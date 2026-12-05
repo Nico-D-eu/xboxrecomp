@@ -14,11 +14,14 @@
  * RECOMP_D3D_PRESENT=1 shows the same frames through a D3D11 swap chain of
  * the window's own instead (gpu_present.c): scaled on the GPU, vsync-paced.
  *
- * The window opens at RECOMP_WINDOW_SCALE times the frame (default 2, made
- * smaller until it fits the desktop) and can be resized; the frame is
- * letterboxed to its 4:3 shape. F11 or Alt+Enter toggles borderless
- * fullscreen, RECOMP_FULLSCREEN=1 starts in it. Closing the window ends the
- * process, as the SDL window does.
+ * The window opens at the frame's size, or RECOMP_WINDOW_SIZE=<w>x<h>, or
+ * RECOMP_WINDOW_SCALE times the frame (made smaller until it fits the
+ * desktop), and can be resized; the frame is letterboxed to its 4:3 shape.
+ * F11 or Alt+Enter toggles borderless fullscreen; RECOMP_WINDOW_MODE=
+ * borderless or RECOMP_FULLSCREEN=1 starts in it. Closing the window ends the
+ * process, as the SDL window does. With RECOMP_GPU=d3d11 the GPU backend
+ * presents on this window through its own swap chain (RECOMP_GPU_PRESENT=gdi
+ * keeps GDI) and the window only keeps s_rgb current for the dumps.
  *
  * Off unless RECOMP_FB_WINDOW is set.
  */
@@ -59,10 +62,11 @@ static uint32_t     *s_rgb;           /* converted 32-bit copy for GDI */
  * finished frame once per flip means the window never reads memory the
  * rasteriser is writing, so what it shows cannot be half of anything.
  *
- * Two buffers and an index, swapped after the copy completes, so the window
- * thread is never reading the one being filled. */
+ * The lock also protects the window's copy: two flips can otherwise reuse
+ * the buffer the window is still reading. */
 static uint32_t     *s_present[2];
-static volatile LONG s_present_idx = -1;   /* -1 until the first flip */
+static LONG          s_present_idx = -1;   /* -1 until the first flip */
+static SRWLOCK       s_present_lock = SRWLOCK_INIT;
 
 /* The last PVIDEO frame shown. A frame stays on screen until the next one or
  * STOP, but once its bank is consumed the title may reuse the memory, so the
@@ -162,12 +166,16 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
         return;
     if (getenv("RECOMP_FB_VA"))
         return;                       /* pinned: leave the old path alone */
+    AcquireSRWLockExclusive(&s_present_lock);
     next = (s_present_idx == 0) ? 1 : 0;
     if (!s_present[next]) {
         s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height,
                                              4);
-        if (!s_present[next])
+        if (!s_present[next]) {
+            ReleaseSRWLockExclusive(&s_present_lock);
+            fprintf(stderr, "  [FBWIN] cannot allocate a presentation frame\n");
             return;
+        }
     }
     bpp = pitch / s_fb_width;
     src = (const uint8_t *)((uintptr_t)fb_va + xbox_GetMemoryOffset());
@@ -196,9 +204,56 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
             memset(dst, 0, (size_t)s_fb_width * 4);
         }
     }
-    /* Published only once it is whole. */
-    InterlockedExchange(&s_present_idx, next);
+    s_present_idx = next;
+    ReleaseSRWLockExclusive(&s_present_lock);
 }
+
+static int fb_copy_presented_frame(uint32_t *dst)
+{
+    int copied = 0;
+
+    AcquireSRWLockShared(&s_present_lock);
+    if (s_present_idx >= 0) {
+        memcpy(dst, s_present[s_present_idx],
+               (size_t)s_fb_width * s_fb_height * 4);
+        copied = 1;
+    }
+    ReleaseSRWLockShared(&s_present_lock);
+    return copied;
+}
+
+/* A finished frame from the D3D11 backend: 32-bit A8R8G8B8 rows, already
+ * out of the GPU, so the window, its dumps and everything downstream see the
+ * GPU's picture through the same buffers the software path fills. */
+void xbox_FramebufferWindowPresentArgb(const void *px, uint32_t w, uint32_t h,
+                                       uint32_t row_pitch)
+{
+    LONG next;
+    uint32_t y, cw, ch;
+
+    if (!s_fb_running || !px)
+        return;
+    AcquireSRWLockExclusive(&s_present_lock);
+    next = (s_present_idx == 0) ? 1 : 0;
+    if (!s_present[next]) {
+        s_present[next] = (uint32_t *)calloc((size_t)s_fb_width * s_fb_height, 4);
+        if (!s_present[next]) {
+            ReleaseSRWLockExclusive(&s_present_lock);
+            return;
+        }
+    }
+    cw = w < s_fb_width ? w : s_fb_width;
+    ch = h < s_fb_height ? h : s_fb_height;
+    for (y = 0; y < ch; y++)
+        memcpy(s_present[next] + (size_t)y * s_fb_width,
+               (const uint8_t *)px + (size_t)y * row_pitch, (size_t)cw * 4);
+    s_present_idx = next;
+    ReleaseSRWLockExclusive(&s_present_lock);
+}
+
+/* Which keys are down lives in src/input/keyboard.c now (upstream): this
+ * window records them there with xbox_InputKeySet, and
+ * xbox_FramebufferKeyDown reads that table. */
 
 /* Title bar, the way ps3recomp's window shows it. Written by the flip,
  * read once a second by the window thread; a torn read shows one stale
@@ -206,6 +261,8 @@ void xbox_FramebufferWindowPresent(uint32_t fb_va, uint32_t pitch)
 static wchar_t       s_title[48] = L"Xbox Recomp";
 static volatile LONG s_flips;
 static volatile LONG s_frame_draws;
+/* RECOMP_WINDOW_TITLE set: that caption stays, without the FPS line. */
+static int           s_fixed_title;
 
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars)
 {
@@ -222,41 +279,109 @@ void xbox_FramebufferWindowFrameStats(uint32_t draws)
     InterlockedExchange(&s_frame_draws, (LONG)draws);
 }
 
-/* Alt+Enter / F11: borderless fullscreen on the window's monitor, and back.
- * (DXGI's own Alt+Enter, exclusive mode at the frame's 640x480, is off --
- * gpu_present.c; both presenters letterbox to any size.) */
-static void fb_toggle_fullscreen(HWND h)
+/* The mouse cursor over the game: hidden from the start, shown while the
+ * mouse moves, hidden again once it has been still for
+ * RECOMP_CURSOR_HIDE_MS (2000 by default; 0 keeps it always visible). Only
+ * over the client area -- the title bar and borders keep theirs. Windows
+ * sends WM_MOUSEMOVE without a move as well (the window appearing under the
+ * cursor, a resize, F11), so a move is the screen position changing. All of
+ * this runs on the window thread. */
+static int   s_cursor_hidden = 1;
+static DWORD s_cursor_moved;
+static POINT s_cursor_pos;
+static DWORD s_cursor_hide_ms = 2000;
+
+static void fb_cursor_init(void)
 {
-    static int full;
-    static RECT saved;
-    static LONG_PTR saved_style;
-    if (!full) {
-        MONITORINFO mi;
-        mi.cbSize = sizeof mi;
-        if (!GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi))
-            return;
-        GetWindowRect(h, &saved);
-        saved_style = GetWindowLongPtrA(h, GWL_STYLE);
-        SetWindowLongPtrA(h, GWL_STYLE, (saved_style & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
-        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
-                     mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-        full = 1;
-    } else {
-        SetWindowLongPtrA(h, GWL_STYLE, saved_style);
-        SetWindowPos(h, NULL, saved.left, saved.top, saved.right - saved.left,
-                     saved.bottom - saved.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_SHOWWINDOW);
-        full = 0;
+    const char *e = getenv("RECOMP_CURSOR_HIDE_MS");
+    if (e)
+        s_cursor_hide_ms = (DWORD)strtoul(e, NULL, 10);
+    s_cursor_hidden = s_cursor_hide_ms != 0;
+    GetCursorPos(&s_cursor_pos);
+    s_cursor_moved = GetTickCount();
+}
+
+/* Is the cursor over this window's client area? */
+static int fb_cursor_over_client(HWND h)
+{
+    POINT p;
+    RECT r;
+    if (!GetCursorPos(&p) || WindowFromPoint(p) != h)
+        return 0;
+    ScreenToClient(h, &p);
+    GetClientRect(h, &r);
+    return PtInRect(&r, p);
+}
+
+static void fb_cursor_moved(void)
+{
+    POINT p;
+    if (!s_cursor_hide_ms || !GetCursorPos(&p)
+            || (p.x == s_cursor_pos.x && p.y == s_cursor_pos.y))
+        return;
+    s_cursor_pos = p;
+    s_cursor_moved = GetTickCount();
+    if (s_cursor_hidden) {
+        s_cursor_hidden = 0;
+        SetCursor(LoadCursorA(NULL, IDC_ARROW));
     }
+}
+
+/* Once per pass of the window loop. */
+static void fb_cursor_tick(HWND h)
+{
+    if (s_cursor_hidden || !s_cursor_hide_ms
+            || GetTickCount() - s_cursor_moved < s_cursor_hide_ms)
+        return;
+    s_cursor_hidden = 1;
+    if (fb_cursor_over_client(h))
+        SetCursor(NULL);
+}
+
+/* Borderless fullscreen: the window as a popup over its whole monitor, with
+ * the windowed placement kept to come back to. F11 or Alt+Enter toggles it;
+ * RECOMP_WINDOW_MODE=borderless starts in it. The D3D11 presenter follows
+ * the client size, so nothing else has to know. */
+/* Set by the project: flush its log on quit, quickly and without stdio
+ * (see WM_CLOSE in fb_wndproc). NULL: fprintf + g_xbox_flush_logs. */
+void (*g_xbox_quit_logs)(void);
+
+static int s_borderless;
+static WINDOWPLACEMENT s_windowed_place = { sizeof(WINDOWPLACEMENT) };
+
+static void fb_set_borderless(HWND h, int on)
+{
+    if (on == s_borderless)
+        return;
+    if (on) {
+        MONITORINFO mi = { sizeof mi };
+        GetWindowPlacement(h, &s_windowed_place);
+        GetMonitorInfoA(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongA(h, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(h, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                     mi.rcMonitor.right - mi.rcMonitor.left,
+                     mi.rcMonitor.bottom - mi.rcMonitor.top,
+                     SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    } else {
+        SetWindowLongA(h, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowPlacement(h, &s_windowed_place);
+        SetWindowPos(h, NULL, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    }
+    s_borderless = on;
 }
 
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    /* First press only (bit 30: the key was already down), and with Alt held
-     * (bit 29) for Enter; neither reaches the key table. */
+    /* F11, or Alt+Enter: borderless fullscreen (fb_set_borderless). First
+     * press only (bit 30: the key was already down), and with Alt held
+     * (bit 29) for Enter; neither reaches the key table, so Alt+Enter is not
+     * also START, its auto-repeat included. (DXGI's own Alt+Enter, exclusive
+     * mode at the frame's 640x480, is off -- gpu_present.c; both presenters
+     * letterbox to any size.) */
     if ((m == WM_SYSKEYDOWN && w == VK_RETURN && (l & (1 << 29)) && !(l & (1 << 30)))
         || (m == WM_KEYDOWN && w == VK_F11 && !(l & (1 << 30)))) {
-        fb_toggle_fullscreen(h);
+        fb_set_borderless(h, !s_borderless);
         return 0;
     }
     if (m == WM_SYSKEYDOWN && w == VK_RETURN)
@@ -264,26 +389,54 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_CLOSE:
     case WM_DESTROY:
-        /* Closing the window ends the run. Only stopping this thread left
-         * every other one running -- audio played on, and the process had
-         * to be ended from Task Manager. The guest has no exit path of its
-         * own to ask. TerminateProcess rather than ExitProcess: the guest
-         * threads are still running, and ExitProcess's cleanup can wait on
-         * a lock one of them held. The exit hook does the reporting that
-         * would otherwise be skipped. RECOMP_CLOSE_KEEPS_RUNNING=1 only
-         * closes the window, as before. */
+        /* Closing the window is quitting the game. Clearing s_fb_running
+         * alone left the title running with no window -- a process only the
+         * task manager could end. There is nothing to shut down in order:
+         * the title saves as it goes, as a console that is switched off
+         * would. Flush the host's buffered log first. TerminateProcess
+         * rather than ExitProcess: the guest threads are still running, and
+         * ExitProcess's cleanup can wait on a lock one of them held.
+         * RECOMP_CLOSE_KEEPS_RUNNING=1 (upstream's) only closes the window. */
         InterlockedExchange(&s_fb_running, 0);
-        if (!getenv("RECOMP_CLOSE_KEEPS_RUNNING")) {
-            fprintf(stderr, "  [FBWIN] window closed: exiting\n");
+        if (getenv("RECOMP_CLOSE_KEEPS_RUNNING"))
+            return 0;
+        /* Gone from the screen at once: what follows (the log drain, then
+         * Windows releasing the D3D device and the guest's address space)
+         * can take seconds, and a window that lingers that long reads as a
+         * game that did not quit. */
+        ShowWindow(h, SW_HIDE);
+        /* A project with an asynchronous log hands us a bounded, stdio-free
+         * flush (g_xbox_quit_logs): a full flush takes the stdio lock and
+         * waits for the log to go quiet, which while other threads print
+         * held Amped 2's quit for 8 s. Without one, the old way, plus the
+         * exit hook (the kernel's missing-file summary), which prints. */
+        if (g_xbox_quit_logs) {
+            g_xbox_quit_logs();
+        } else {
+            extern void (*g_xbox_flush_logs)(void);
+            fprintf(stderr, "  [WINDOW] closed -- exiting\n");
             recomp_exit_hook_run("window");
+            if (g_xbox_flush_logs)
+                g_xbox_flush_logs();
             fflush(stdout);
             fflush(stderr);
-            TerminateProcess(GetCurrentProcess(), 0);
         }
+        TerminateProcess(GetCurrentProcess(), 0);
+        return 0;
+
+    case WM_APP + 0x11:
+        /* xbox_SetFullscreen, from another thread. */
+        fb_set_borderless(h, (int)w);
         return 0;
 
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
+        /* F3: the debug overlay (nv2a_d3d11.c), not passed to the title. */
+        if (w == VK_F3 && !(l & (1 << 30))) {
+            extern volatile long g_xbox_hud_on;
+            InterlockedExchange(&g_xbox_hud_on, !g_xbox_hud_on);
+            return 0;
+        }
         xbox_InputKeySet((int)w, 1);
         /* A Shift, Ctrl or Alt is also its side's key, for bindings to
          * "lshift" and the like; wParam stays the either-side one. */
@@ -326,6 +479,17 @@ static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
             }
         }
         return m == WM_SYSKEYUP ? DefWindowProcA(h, m, w, l) : 0;
+
+    case WM_MOUSEMOVE:
+        fb_cursor_moved();
+        return 0;
+
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT && s_cursor_hidden) {
+            SetCursor(NULL);
+            return TRUE;
+        }
+        return DefWindowProcA(h, m, w, l);
 
     /* Mouse buttons go in the same table, for bindings that name them.
      * Capturing the mouse while one is down delivers its release even
@@ -435,6 +599,47 @@ int xbox_FramebufferDumpBmp(const char *path)
     return 0;
 }
 
+/* The window, for a presenter that draws into it directly (the D3D11
+ * backend's swap chain). Once one claims it, GDI stops painting: the two
+ * would fight over the same client area. */
+static volatile HWND s_fb_hwnd;
+static volatile LONG s_fb_gdi_off;
+
+HWND xbox_FramebufferWindowHwnd(void)
+{
+    return s_fb_hwnd;
+}
+
+/* Quit as the window's close button does (WM_CLOSE -> fb_wndproc), for a
+ * project that offers it from inside the title -- Amped 2's menu mod has a
+ * QUIT item. Callable from any thread; no window, no-op. */
+void xbox_RequestQuit(void)
+{
+    HWND h = s_fb_hwnd;
+    if (h)
+        PostMessageA(h, WM_CLOSE, 0, 0);
+}
+
+/* Borderless fullscreen on or off, as F11 does, for a project that offers it
+ * in the title's own options (Amped 2's Game Options). Callable from any
+ * thread: the change is made on the window's thread. */
+void xbox_SetFullscreen(int on)
+{
+    HWND h = s_fb_hwnd;
+    if (h)
+        PostMessageA(h, WM_APP + 0x11, (WPARAM)(on != 0), 0);
+}
+
+int xbox_IsFullscreen(void)
+{
+    return s_borderless;
+}
+
+void xbox_FramebufferWindowClaim(void)
+{
+    InterlockedExchange(&s_fb_gdi_off, 1);
+}
+
 /* GDI: the frame letterboxed into the client area, like the D3D11
  * presenter; the borders are cleared when the size changes. */
 static void gdi_blit(HWND hwnd, HDC hdc, const BITMAPINFO *bi)
@@ -481,6 +686,10 @@ static DWORD WINAPI fb_thread(LPVOID unused)
     int fb_pinned;
 
     (void)unused;
+    {
+        extern void xbox_PinHostThread(void);
+        xbox_PinHostThread();           /* not the guest's CPU */
+    }
 
     {
         WNDCLASSA wc;
@@ -488,33 +697,61 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         wc.lpfnWndProc   = fb_wndproc;
         wc.hInstance     = GetModuleHandleA(NULL);
         wc.hCursor       = LoadCursorA(NULL, IDC_ARROW);
+        wc.hIcon         = LoadIconA(wc.hInstance, MAKEINTRESOURCEA(1));  /* the game's, if it has one */
         wc.lpszClassName = "XboxRecompFramebuffer";
         RegisterClassA(&wc);
     }
+    /* RECOMP_WINDOW_SIZE=<w>x<h>: the client area (the guest's own size by
+     * default); RECOMP_WINDOW_TITLE: the caption.
+     *
+     * RECOMP_WINDOW_SCALE (1-8, upstream's, as in the SDL window), when
+     * RECOMP_WINDOW_SIZE is not set: the client area is the frame times this,
+     * made smaller until the window fits the desktop work area, and centred
+     * on it. Neither set: the frame's own size where Windows puts it, as this
+     * window has always opened. Any size is letterboxed to the frame's shape
+     * (gdi_blit, or the D3D11 presenter). */
     {
-        /* RECOMP_WINDOW_SCALE (1-8, default 2, as in the SDL window): the
-         * client area is the frame times this, made smaller until the window
-         * fits the desktop work area, and centred on it. */
-        const char *e = getenv("RECOMP_WINDOW_SCALE");
-        int scale = e ? atoi(e) : 2;
-        RECT work;
-        if (scale < 1 || scale > 8)
-            scale = 2;
-        if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
-            work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
+        const char *sz = getenv("RECOMP_WINDOW_SIZE");
+        const char *sc = getenv("RECOMP_WINDOW_SCALE");
+        const char *title = getenv("RECOMP_WINDOW_TITLE");
+        unsigned cw = s_fb_width, ch = s_fb_height;
+        int sized = 0, x = CW_USEDEFAULT, y = CW_USEDEFAULT;
+        if (sz) {
+            unsigned a = 0, b = 0;
+            if (sscanf(sz, "%ux%u", &a, &b) == 2 && a >= 320 && b >= 240
+                    && a <= 16384 && b <= 16384) {
+                cw = a;
+                ch = b;
+                sized = 1;
+            }
         }
-        for (;; scale--) {
-            r.left = 0; r.top = 0;
-            r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
+        if (!sized && sc) {
+            int scale = atoi(sc);
+            RECT work;
+            if (scale < 1 || scale > 8)
+                scale = 2;
+            if (!SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
+                work.left = work.top = 0; work.right = 1920; work.bottom = 1080;
+            }
+            for (;; scale--) {
+                r.left = 0; r.top = 0;
+                r.right = (LONG)s_fb_width * scale; r.bottom = (LONG)s_fb_height * scale;
+                AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+                if (scale <= 1 || (r.right - r.left <= work.right - work.left
+                                   && r.bottom - r.top <= work.bottom - work.top))
+                    break;
+            }
+            x = work.left + ((work.right - work.left) - (r.right - r.left)) / 2;
+            y = work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2;
+        } else {
+            r.left = 0; r.top = 0; r.right = (LONG)cw; r.bottom = (LONG)ch;
             AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-            if (scale <= 1 || (r.right - r.left <= work.right - work.left
-                               && r.bottom - r.top <= work.bottom - work.top))
-                break;
         }
-        hwnd = CreateWindowExA(0, "XboxRecompFramebuffer", "Xbox Recomp - Framebuffer",
+        s_fixed_title = title && *title;
+        hwnd = CreateWindowExA(0, "XboxRecompFramebuffer",
+                               s_fixed_title ? title : "Xbox Recomp - Framebuffer",
                                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                               work.left + ((work.right - work.left) - (r.right - r.left)) / 2,
-                               work.top + ((work.bottom - work.top) - (r.bottom - r.top)) / 2,
+                               x, y,
                                r.right - r.left, r.bottom - r.top,
                                NULL, NULL, GetModuleHandleA(NULL), NULL);
     }
@@ -522,11 +759,20 @@ static DWORD WINAPI fb_thread(LPVOID unused)
         InterlockedExchange(&s_fb_running, 0);
         return 0;
     }
-    hdc = GetDC(hwnd);
     {
+        const char *mode = getenv("RECOMP_WINDOW_MODE");
+        if (mode && (!_stricmp(mode, "borderless") || !_stricmp(mode, "fullscreen")))
+            fb_set_borderless(hwnd, 1);
+    }
+    hdc = GetDC(hwnd);
+    s_fb_hwnd = hwnd;
+    fb_cursor_init();
+    {
+        /* RECOMP_FULLSCREEN=1 (upstream's switch) starts borderless too, as
+         * RECOMP_WINDOW_MODE=borderless does. */
         const char *fs = getenv("RECOMP_FULLSCREEN");
         if (fs && *fs && *fs != '0')
-            fb_toggle_fullscreen(hwnd);
+            fb_set_borderless(hwnd, 1);
     }
 
     memset(&bi, 0, sizeof(bi));
@@ -543,8 +789,18 @@ static DWORD WINAPI fb_thread(LPVOID unused)
 
     fprintf(stderr, "  [FBWIN] framebuffer window open (%ux%u)\n",
             s_fb_width, s_fb_height);
-    if (gpu_present_enabled())
-        gpu_present_init(hwnd, s_fb_width, s_fb_height);
+    /* Two swap chains cannot share a window: the D3D11 GPU backend
+     * (RECOMP_GPU=d3d11) presents on it itself unless RECOMP_GPU_PRESENT=gdi
+     * (xbox_FramebufferWindowClaim), so then RECOMP_D3D_PRESENT stands
+     * aside. */
+    if (gpu_present_enabled()) {
+        const char *g = getenv("RECOMP_GPU"), *gp = getenv("RECOMP_GPU_PRESENT");
+        if (g && !_stricmp(g, "d3d11") && !(gp && !_stricmp(gp, "gdi")))
+            fprintf(stderr, "  [FBWIN] RECOMP_D3D_PRESENT ignored: the D3D11 "
+                            "backend presents on this window\n");
+        else
+            gpu_present_init(hwnd, s_fb_width, s_fb_height);
+    }
 
     while (InterlockedCompareExchange(&s_fb_running, 1, 1)) {
         MSG msg;
@@ -553,14 +809,14 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
-        if (s_present_idx >= 0 && s_rgb) {
+        fb_cursor_tick(hwnd);
+        if (s_fb_gdi_off && s_rgb && fb_copy_presented_frame(s_rgb)) {
+            /* A swap chain owns the client area; keep s_rgb current for the
+             * dumps, paint nothing. */
+        } else if (s_rgb && fb_copy_presented_frame(s_rgb)) {
             /* A finished frame, published by the flip. Copied into s_rgb so
              * the dump path and GDI see one consistent image even if the
              * next flip lands mid-blit. */
-            LONG idx = s_present_idx;
-            if (s_present[idx])
-                memcpy(s_rgb, s_present[idx],
-                       (size_t)s_fb_width * s_fb_height * 4);
             if (!fb_pinned)
                 fb_overlay();
             paced = fb_show(hwnd, hdc, &bi);
@@ -601,7 +857,7 @@ static DWORD WINAPI fb_thread(LPVOID unused)
             static DWORD t0;
             static LONG f0;
             DWORD now = GetTickCount();
-            if (now - t0 >= 1000) {
+            if (now - t0 >= 1000 && !s_fixed_title) {
                 LONG f = s_flips;
                 wchar_t tb[128];
                 _snwprintf(tb, 127, L"%ls | FPS: %.1f | draws: %ld", s_title,

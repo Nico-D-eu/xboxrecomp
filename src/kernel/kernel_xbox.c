@@ -10,6 +10,8 @@
  */
 
 #include "kernel.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -127,6 +129,78 @@ NTSTATUS __stdcall xbox_XeUnloadSection(PXBE_SECTION_HEADER Section)
  *   - Time zone: the host's
  * ============================================================================ */
 
+/*
+ * RECOMP_VIDEO_MODES: the video modes the console's dashboard has enabled, as
+ * a comma list of 480p, 720p, 1080i, widescreen, letterbox, pal60 (or "none").
+ *
+ * Unset, the answers stay what they always were. Set, XC_VIDEO reports these
+ * flags in the EEPROM's own layout, XC_FACTORY_AV_REGION reports NTSC-M, and
+ * HalBootSMCVideoMode reports an HDTV pack -- the three things XAPI's
+ * XGetVideoFlags consults before a title sees a single HD flag. Titles with
+ * built-in HD or widescreen modes then pick them themselves (Amped 2 goes
+ * to 1280x720 progressive when it sees 720p).
+ */
+LONG xbox_VideoModesFlags(void)
+{
+    static LONG cached = -2;
+    const char *env, *p;
+
+    if (cached != -2)
+        return cached;
+    env = getenv("RECOMP_VIDEO_MODES");
+    if (!env) {
+        /* Upstream's opt-ins (#320): RECOMP_VIDEO_WIDESCREEN=1 and
+         * RECOMP_VIDEO_480P=1 add to NTSC 480i with the 60 Hz bit. Routed
+         * through here so they get the AV region and HDTV pack too, which
+         * XAPI needs before it passes 480p on. */
+        const char *ws = getenv("RECOMP_VIDEO_WIDESCREEN");
+        const char *p480 = getenv("RECOMP_VIDEO_480P");
+        int want_ws = ws && strcmp(ws, "1") == 0;
+        int want_480 = p480 && strcmp(p480, "1") == 0;
+
+        if (!want_ws && !want_480) {
+            cached = -1;
+            return cached;
+        }
+        cached = XC_VIDEO_FLAGS_60Hz
+               | (want_ws ? XC_VIDEO_FLAGS_WIDESCREEN : 0)
+               | (want_480 ? XC_VIDEO_FLAGS_HDTV_480p : 0);
+        return cached;
+    }
+
+    cached = 0;
+    for (p = env; *p; ) {
+        static const struct { const char *name; LONG flag; } names[] = {
+            { "480p",       XC_VIDEO_FLAGS_HDTV_480p  },
+            { "720p",       XC_VIDEO_FLAGS_HDTV_720p  },
+            { "1080i",      XC_VIDEO_FLAGS_HDTV_1080i },
+            { "widescreen", XC_VIDEO_FLAGS_WIDESCREEN },
+            { "letterbox",  XC_VIDEO_FLAGS_LETTERBOX  },
+            { "pal60",      XC_VIDEO_FLAGS_PAL_60Hz   },
+            { "none",       0                         },
+        };
+        size_t len = strcspn(p, ",; ");
+        size_t i;
+        int known = 0;
+
+        for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+            if (strlen(names[i].name) == len && _strnicmp(p, names[i].name, len) == 0) {
+                cached |= names[i].flag;
+                known = 1;
+            }
+        }
+        if (len && !known)
+            fprintf(stderr, "[video] RECOMP_VIDEO_MODES: unknown mode '%.*s'\n",
+                    (int)len, p);
+        p += len;
+        while (*p == ',' || *p == ';' || *p == ' ')
+            p++;
+    }
+    fprintf(stderr, "[video] RECOMP_VIDEO_MODES=%s -> XC_VIDEO 0x%08lX\n",
+            env, (unsigned long)cached);
+    return cached;
+}
+
 /* The console's time zone. The EEPROM holds the bias (UTC = local + bias,
  * in minutes), the standard and daylight biases added to it, four-character
  * names, and the dates daylight time starts and ends (month, week of the
@@ -220,9 +294,13 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
 
     case XC_VIDEO:
-        /* NTSC with widescreen and HDTV support enabled */
+        /* RECOMP_VIDEO_MODES or the upstream opt-ins when set (xbox_VideoModesFlags). */
         if (ValueLength >= sizeof(ULONG)) {
-            *(PULONG)Value = XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV;
+            /* Without RECOMP_VIDEO_MODES this keeps the old value, which was
+             * meant as widescreen + HD but sits in the low bits that
+             * XGetVideoFlags shifts away, so titles have always seen 0. */
+            LONG modes = xbox_VideoModesFlags();
+            *(PULONG)Value = modes >= 0 ? (ULONG)modes : 0x00000003;
             if (Type) *Type = 4; /* REG_DWORD */
             if (ResultLength) *ResultLength = sizeof(ULONG);
         }
@@ -313,7 +391,12 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         memcpy(blk + 0x28, &s_tz.std_bias, 4);
         memcpy(blk + 0x2C, &s_tz.dlt_bias, 4);
         { ULONG v = 1; memcpy(blk + 0x30, &v, 4); }                       /* English */
-        { ULONG v = XC_VIDEO_FLAGS_WIDESCREEN | XC_VIDEO_FLAGS_HDTV; memcpy(blk + 0x34, &v, 4); }
+        {   /* video: the XC_VIDEO answer above (RECOMP_VIDEO_MODES, else the
+             * old low-bit 0x3 that XGetVideoFlags reads as 0) */
+            LONG modes = xbox_VideoModesFlags();
+            ULONG v = modes >= 0 ? (ULONG)modes : 0x00000003;
+            memcpy(blk + 0x34, &v, 4);
+        }
         /* 0x58 is MiscFlags (0); DvdRegion is the last field, at 0x5C. */
         { ULONG v = 1; memcpy(blk + 0x5C, &v, 4); }                       /* DVD region 1 */
         if (Type) *Type = 3;
@@ -326,6 +409,16 @@ NTSTATUS __stdcall xbox_ExQueryNonVolatileSetting(
         break;
     }
 
+    case XC_FACTORY_AV_REGION:
+        /* NTSC-M 60 Hz, as AvSendTVEncoderOption already reports. Only with
+         * RECOMP_VIDEO_MODES; otherwise it falls through to zeros as before. */
+        if (xbox_VideoModesFlags() >= 0 && ValueLength >= sizeof(ULONG)) {
+            *(PULONG)Value = XC_AV_REGION_NTSC_M;
+            if (Type) *Type = 4;
+            if (ResultLength) *ResultLength = sizeof(ULONG);
+            break;
+        }
+        /* fall through */
     default:
         xbox_log(XBOX_LOG_WARN, XBOX_LOG_XBOX,
             "ExQueryNonVolatileSetting: unhandled index 0x%02X", ValueIndex);

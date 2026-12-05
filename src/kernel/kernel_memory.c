@@ -10,11 +10,13 @@
  */
 
 #include "kernel.h"
-#include "xbox_memory_layout.h"   /* xbox_PhysNoteRamName */
+#include "xbox_memory_layout.h"   /* g_xbox_total_ram, XBOX_DEVKIT_RAM, xbox_PhysNoteRamName */
 #if defined(_WIN32)
 /* _aligned_malloc/_aligned_free; POSIX gets them from win32_compat.h */
 #include <malloc.h>
 #endif
+#include <stdio.h>
+#include <stdlib.h>
 
 /* ============================================================================
  * Helper: Xbox protect flags → Win32 protect flags
@@ -139,9 +141,9 @@ NTSTATUS __stdcall xbox_MmQueryStatistics(PXBOX_MM_STATISTICS MemoryStatistics)
     memset(MemoryStatistics, 0, sizeof(XBOX_MM_STATISTICS));
     MemoryStatistics->Length = sizeof(XBOX_MM_STATISTICS);
 
-    /* Xbox has 64MB RAM. Report plausible values. */
+    /* 64 MB on a retail Xbox, 128 MB with RECOMP_GUEST_RAM_MB=128. */
     ULONG page_size = 4096;
-    MemoryStatistics->TotalPhysicalPages = 64 * 1024 * 1024 / page_size; /* 16384 pages */
+    MemoryStatistics->TotalPhysicalPages = (ULONG)(g_xbox_total_ram / page_size);
     MemoryStatistics->AvailablePages = (ULONG)(ms.ullAvailPhys / page_size);
     if (MemoryStatistics->AvailablePages > MemoryStatistics->TotalPhysicalPages)
         MemoryStatistics->AvailablePages = MemoryStatistics->TotalPhysicalPages / 2;
@@ -164,12 +166,78 @@ VOID __stdcall xbox_MmUnmapIoSpace(PVOID BaseAddress, ULONG NumberOfBytes)
         VirtualFree(BaseAddress, 0, MEM_RELEASE);
 }
 
+/* Which store each physical page handed to hardware lives in: 1 when the
+ * address came from ordinary memory (low RAM), 0 when from the contiguous
+ * window. Physical addresses are ambiguous here -- the two are separate
+ * storage with overlapping offsets -- and a device model that reads physical
+ * memory needs to know which one the title meant. DirectSound builds its
+ * scatter-gather tables with this call, one page at a time; XACT keeps its
+ * wave banks in the ordinary heap, so the APU read every ADPCM sound effect
+ * out of the wrong store and played noise. */
+volatile uint8_t g_xbox_phys_lowram[XBOX_DEVKIT_RAM >> 12];   /* by window page */
+
+/* Physical addresses for ordinary memory, out of the window's way.
+ *
+ * The flag table above cannot tell two live buffers apart: one bit per
+ * physical page, last caller wins. Amped 2 keeps its music ring (a looping
+ * DirectSound buffer XACT refills from WMA) in the heap; in a level, the
+ * title asks for the physical address of contiguous pages too, and when one
+ * shares the ring's page number the bit flips and the APU reads the music
+ * out of the window -- texture or geometry bytes, a constant DC of -0.15 to
+ * -0.5 in the per-voice stats, heard as crackle and distortion until the
+ * menu re-creates the ring (23 of our own runs showed it, 2026-10-02).
+ *
+ * So ordinary memory answers in 64-128 MB, the upper half of a 128 MB debug
+ * kit, which the console's own DirectSound and XAPI handle: no contiguous
+ * page has a number there. The device models map it back (apu_phys,
+ * dma_resolve, OHCI's bus_va). RECOMP_PHYS_SPLIT=0 restores the shared
+ * numbering and the flag table alone. */
+int xbox_PhysSplit(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_PHYS_SPLIT");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
+/* RECOMP_PHYS_TRACE: report a page asked for from one store after the
+ * other (a collision the flag table would have lost). Counted always. */
+volatile LONG g_xbox_phys_flips;
+
+extern uint32_t xbox_ContiguousAllocatedBytes(void);
+
+static void phys_note_store(uint32_t pa, uint8_t lowram, uint32_t va)
+{
+    static int trace = -1;
+    uint8_t was = g_xbox_phys_lowram[pa >> 12];
+    if (was == lowram)
+        return;
+    if (!was && !lowram)
+        return;
+    /* A page seen before (the table starts at 0, so only a 1 -> 0 flip, or
+     * a 0 -> 1 on a page we know was handed out from the window, counts). */
+    if (was || pa < xbox_ContiguousAllocatedBytes()) {
+        long n = InterlockedIncrement(&g_xbox_phys_flips);
+        if (trace < 0)
+            trace = getenv("RECOMP_PHYS_TRACE") != NULL;
+        if (trace && n <= 24) {
+            fprintf(stderr, "  [PHYS] page %08X now %s (va %08X), was %s\n", pa & ~0xFFFu,
+                    lowram ? "ordinary memory" : "the window", va,
+                    was ? "ordinary memory" : "the window");
+            fflush(stderr);
+        }
+    }
+}
+
 ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress)
 {
     /*
      * The contiguous arena is the virtual window onto physical RAM, so an
      * address inside it is its physical offset plus XBOX_CONTIG_BASE. Anything
-     * outside passes through unchanged.
+     * outside passes through unchanged, except ordinary memory when the
+     * numbers are split (xbox_PhysSplit, below).
      *
      * The only implementation. bridge_MmGetPhysicalAddress calls this rather
      * than repeating the arithmetic: the two used to disagree, with the bridge
@@ -181,11 +249,29 @@ ULONG_PTR __stdcall xbox_MmGetPhysicalAddress(PVOID BaseAddress)
      */
     uint32_t va = (uint32_t)(uintptr_t)BaseAddress;
     if (va >= XBOX_CONTIG_BASE &&
-            (uint64_t)va < (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE)
-        return (ULONG_PTR)(va - XBOX_CONTIG_BASE);
-    /* The same number can be a window page; record that the title meant RAM
-     * (xbox_PhysNoteRamName says why the APU needs to know). */
-    xbox_PhysNoteRamName(va);
+            (uint64_t)va < (uint64_t)XBOX_CONTIG_BASE + XBOX_CONTIG_SIZE) {
+        uint32_t pa = va - XBOX_CONTIG_BASE;
+        if (pa < XBOX_DEVKIT_RAM) {
+            phys_note_store(pa, 0, va);
+            g_xbox_phys_lowram[pa >> 12] = 0;
+        }
+        return (ULONG_PTR)pa;
+    }
+    if (va < g_xbox_ram_top) {
+        /* Upstream's record of the same fact, for the APU's resolver: the
+         * title meant RAM here (xbox_PhysNoteRamName says why the APU needs
+         * to know). Kept up whether or not the numbers below are split. */
+        xbox_PhysNoteRamName(va);
+        if (va < XBOX_DEVKIT_RAM) {
+            phys_note_store(va, 1, va);
+            g_xbox_phys_lowram[va >> 12] = 1;
+        }
+        /* Ordinary memory answers in 64-128 MB (a debug kit's upper half),
+         * where nothing in the contiguous window can have the same number:
+         * see XBOX_PHYS_LOWRAM_BASE. */
+        if (xbox_PhysSplit())
+            return (ULONG_PTR)(XBOX_PHYS_LOWRAM_BASE + va);
+    }
     return (ULONG_PTR)va;
 }
 

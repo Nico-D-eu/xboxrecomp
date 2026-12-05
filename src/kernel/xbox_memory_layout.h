@@ -29,6 +29,11 @@
 extern "C" {
 #endif
 
+/* Thread placement: guest code on one CPU, emulated hardware on the rest.
+ * See xbox_memory_layout.c. */
+void xbox_PinGuestThread(void);
+void xbox_PinHostThread(void);
+
 /* ================================================================
  * Xbox memory map constants
  * ================================================================ */
@@ -82,6 +87,10 @@ void xbox_SetMapSize(size_t bytes);
  * Returns 0 if the mapping is no larger than RAM, or if it is exhausted.
  * See the implementation for why reservations must not come from the heap. */
 uint32_t xbox_ReserveAlloc(uint32_t size, uint32_t align);
+
+/* Complete a DSP mailbox command word as soon as it is posted (see
+ * RECOMP_DSP_ACK in xbox_memory_layout.c), for a word found at runtime. */
+void xbox_DspAckAdd(uint32_t va);
 
 /* Bounds of the guest's executable sections, derived from the XBE at load.
  *
@@ -201,7 +210,8 @@ uint32_t xbox_ContiguousAllocEx(uint32_t size, uint32_t alignment,
                                 uint32_t phys_lo, uint32_t phys_hi);
 /* Record a block the caller placed itself, so it is not handed out again. */
 void xbox_ContiguousClaim(uint32_t va, uint32_t size);
-/* Release a block (RECOMP_HEAP_RECLAIM only); 0 if va is not in the window. */
+/* Free a block from xbox_ContiguousAlloc/AllocEx/Claim. Returns 0 if `va` is
+ * not the start of one (the caller may then try the heap). */
 int xbox_ContiguousFree(uint32_t va);
 /* Bytes from va to the end of its block, 0 if va is not allocated. */
 uint32_t xbox_ContiguousBlockSize(uint32_t va);
@@ -213,11 +223,23 @@ const volatile uint8_t *xbox_ContiguousPageMap(void);
 /* MmGetPhysicalAddress named this VA; recorded if it is a heap page below
  * 64 MB (the image and stacks are not recorded). */
 void xbox_PhysNoteRamName(uint32_t va);
+/* The physical number MmGetPhysicalAddress gives a RAM address (one outside
+ * the window): a heap page below 64 MB gets its alias in the first RAM mirror
+ * (va + xbox_PhysRamAlias()), so no window page shares the number; anything
+ * else, or every address when there is no alias, is the identity, and a heap
+ * page is then recorded with xbox_PhysNoteRamName. */
+uint32_t xbox_PhysRamName(uint32_t va);
+/* What xbox_PhysRamName adds to a heap page: the RAM size when the first
+ * mirror is mapped and RECOMP_PHYS_RAM_ALIAS is not 0, else 0. */
+uint32_t xbox_PhysRamAlias(void);
 /* One byte per 4 KB physical page below 64 MB, nonzero while the title holds
  * a RAM name for a heap page there (see xbox_PhysNoteRamName); cleared when
  * no live heap block covers the page any more. Read without a lock; a device
  * model's view. */
 const volatile uint8_t *xbox_PhysRamNameMap(void);
+/* Whether physical byte `pa` lies in a live heap block the title named:
+ * the page map refined to the block (see xbox_PhysRamNamedAt). */
+int xbox_PhysRamNamedAt(uint32_t pa);
 uint32_t xbox_ContiguousInUseBytes(void);
 
 int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
@@ -525,6 +547,8 @@ uint32_t xbox_HeapAlloc(uint32_t size, uint32_t alignment);
  * Free a block from the Xbox heap. Currently a no-op (bump allocator).
  */
 void xbox_HeapFree(uint32_t xbox_va);
+/* Free when the heap next runs out of space (NtFreeVirtualMemory). */
+void xbox_HeapFreeDeferred(uint32_t xbox_va);
 
 /**
  * Bytes remaining in the heap block containing this guest address, or 0 if the

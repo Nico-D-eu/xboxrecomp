@@ -69,27 +69,26 @@ def test_loop_head_inherits_flags_from_both_predecessors():
     assert "CMP_EQ" in code or "== 0" in code, code
 
 
-def test_disagreeing_predecessors_keep_the_fallback():
+def test_disagreeing_predecessors_read_zf_from_the_snapshot():
     # Two predecessors reach the jz: one after `sub`, one after `inc`, whose
-    # flags come from a different operand. The join must not inherit either:
-    # each edge sets the join's own variable from its own result.
+    # flags come from a different operand. No register answers ZF for both,
+    # but both left their result in _fa, so ZF is (_fa == 0) either way.
     #   +0  sub eax, ecx
-    #   +2  jmp +3            -> the jz at +5
+    #   +2  jz +1             -> the jz at +5
     #   +4  inc edx           (falls through to the jz, different flag source)
     #   +5 L: jz +1
     #   +7  ret
     image = (b"\x29\xC8"          # sub eax, ecx
-             b"\xEB\x01"          # jmp +1 -> +5
+             b"\x74\x01"          # jz +1 -> +5; both predecessors reachable
              b"\x42"              # inc edx
              b"\x74\x00"          # jz +0 -> +7
              b"\xC3")             # ret
     code = _translate(image)
-    assert "if (_flags /*" not in code, code
-    assert "if (_jf_00010005 /* je" in code, code
-    assert code.count("_jf_00010005 = ((_fa == 0)) ? 1 : 0;") == 2, code
+    assert "_flags /*" not in code, code
+    assert "(_fa == 0)" in code, code
 
 
 if __name__ == "__main__":
     test_loop_head_inherits_flags_from_both_predecessors()
-    test_disagreeing_predecessors_keep_the_fallback()
+    test_disagreeing_predecessors_read_zf_from_the_snapshot()
     print("ok")
