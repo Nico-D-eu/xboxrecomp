@@ -4220,6 +4220,26 @@ static void pace_display(void)
                         (double)(now.QuadPart - start) / qf.QuadPart,
                         (double)g_d3d11_idle_ticks * 1000.0 / qf.QuadPart,
                         s_st.vs_compiled, s_st.ps_compiled, s_st.tex_uploads);
+                /* RECOMP_PACE_SNAPSHOT: what every thread is doing while
+                 * frames come late, through the host's snapshot hook (the
+                 * stall snapshot's thread dump). At most one each 250 ms
+                 * and 24 in all, as a dump suspends every thread. */
+                {
+                    extern void (*g_xbox_snapshot_hook)(const char *why);
+                    static int snap = -1, snaps;
+                    static LONGLONG last_snap;
+                    if (snap < 0)
+                        snap = getenv("RECOMP_PACE_SNAPSHOT") != NULL;
+                    if (snap && g_xbox_snapshot_hook && snaps < 24
+                        && now.QuadPart - last_snap >= qf.QuadPart / 4) {
+                        char why[64];
+                        snprintf(why, sizeof why, "a frame %.0f ms late",
+                                 (double)(now.QuadPart - due) * 1000.0 / qf.QuadPart);
+                        last_snap = now.QuadPart;
+                        snaps++;
+                        g_xbox_snapshot_hook(why);
+                    }
+                }
             }
             entry = now.QuadPart;
         }
