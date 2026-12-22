@@ -920,7 +920,7 @@ static void lean_init(void)
     if (e && *e == '0')
         return;
     s_lean_compare = e && !strcmp(e, "compare");
-#if !defined(__ANDROID__) && !defined(__PROSPERO__)
+#if !defined(__ANDROID__)
     /* GLX wants a drawable for every current context. */
     s_lean_win = SDL_CreateWindow("nv2a_gl lean", 0, 0, 16, 16,
                                   SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
