@@ -1052,3 +1052,10 @@ size_t nv2a_hlsl_ps_lean(const Nv2aHlslPsKey *key, const Nv2aHlslPsLean *lean,
     size_t n = gen_ps(key, buf, size, 0);
     return n ? lean_rewrite(buf, n, lean) : 0;
 }
+
+size_t nv2a_glsl_ps_lean(const Nv2aHlslPsKey *key, const Nv2aHlslPsLean *lean,
+                         char *buf, size_t size)
+{
+    size_t n = gen_ps(key, buf, size, 1);
+    return n ? lean_rewrite(buf, n, lean) : 0;
+}

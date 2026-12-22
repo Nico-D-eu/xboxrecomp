@@ -115,5 +115,7 @@ size_t nv2a_glsl_vs(const Nv2aVpState *vp, char *buf, size_t size,
                     int *writes_consts);
 size_t nv2a_glsl_vs_passthrough(char *buf, size_t size);
 size_t nv2a_glsl_ps(const Nv2aHlslPsKey *key, char *buf, size_t size);
+size_t nv2a_glsl_ps_lean(const Nv2aHlslPsKey *key, const Nv2aHlslPsLean *lean,
+                         char *buf, size_t size);
 
 #endif

@@ -760,12 +760,51 @@ static uint64_t vp_hash(const Nv2aVpState *vp)
     return h;
 }
 
-static GLuint program_for(const Nv2aHwDraw *d)
+/* Two shaders linked, with their uniform blocks and samplers in place. The
+ * program is left current. 0: it did not link. */
+static GLuint link_program(GLuint vs, GLuint ps)
 {
     static const char *const k_samplers[16] = {
         "tx0", "tx1", "tx2", "tx3", "cx0", "cx1", "cx2", "cx3",
         "tv0", "tv1", "tv2", "tv3", "tz0", "tz1", "tz2", "tz3"
     };
+    static const char *const k_blocks[3] = { "VSC", "VSD", "PSC" };
+    GLuint prog = glCreateProgram();
+    GLint ok = 0;
+    int k;
+
+    glAttachShader(prog, vs);
+    glAttachShader(prog, ps);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        if (s_compile_fail++ < 4)
+            fprintf(stderr, "  [GL] program failed to link: %s\n", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    for (k = 0; k < 3; k++) {
+        GLuint b = glGetUniformBlockIndex(prog, k_blocks[k]);
+        if (b != GL_INVALID_INDEX)      /* a lean shader may read no constant */
+            glUniformBlockBinding(prog, b, (GLuint)k);
+    }
+    glUseProgram(prog);
+    for (k = 0; k < 16; k++) {
+        GLint loc = glGetUniformLocation(prog, k_samplers[k]);
+        if (loc >= 0)
+            glUniform1i(loc, k);
+    }
+    return prog;
+}
+
+/* The keys of the program program_for returned last, for lean_for. */
+static uint64_t s_cur_vk, s_cur_pk;
+static Nv2aHlslPsKey s_cur_psk;
+
+static GLuint program_for(const Nv2aHwDraw *d)
+{
     Nv2aHlslPsKey pk;
     uint64_t vk, pkh;
     GLuint vs, ps;
@@ -774,11 +813,12 @@ static GLuint program_for(const Nv2aHwDraw *d)
     vk = d->use_vp ? vp_hash(d->vp) : 1u;
     nv2a_hlsl_ps_key(d->comb, &pk);
     pkh = hash64(&pk, sizeof pk, 3);
+    s_cur_vk = vk;
+    s_cur_pk = pkh;
+    s_cur_psk = pk;
     at = (uint32_t)((vk ^ (pkh * 31u)) % PROG_SLOTS);
     for (i = 0; i < PROG_SLOTS; i++) {
         GlProgram *e = &s_prog[(at + i) % PROG_SLOTS];
-        GLint ok = 0;
-        int k;
 
         if (e->prog && e->vs == vk && e->ps == pkh)
             return e->prog;
@@ -788,34 +828,176 @@ static GLuint program_for(const Nv2aHwDraw *d)
         ps = shader_for(s_ps_cache, pkh, GL_FRAGMENT_SHADER, &pk);
         if (!vs || !ps)
             return 0;
-        e->prog = glCreateProgram();
-        glAttachShader(e->prog, vs);
-        glAttachShader(e->prog, ps);
-        glLinkProgram(e->prog);
-        glGetProgramiv(e->prog, GL_LINK_STATUS, &ok);
-        if (!ok) {
-            char log[1024];
-            glGetProgramInfoLog(e->prog, sizeof log, NULL, log);
-            if (s_compile_fail++ < 4)
-                fprintf(stderr, "  [GL] program failed to link: %s\n", log);
-            glDeleteProgram(e->prog);
-            e->prog = 0;
+        e->prog = link_program(vs, ps);
+        if (!e->prog)
             return 0;
-        }
-        glUniformBlockBinding(e->prog, glGetUniformBlockIndex(e->prog, "VSC"), 0);
-        glUniformBlockBinding(e->prog, glGetUniformBlockIndex(e->prog, "VSD"), 1);
-        glUniformBlockBinding(e->prog, glGetUniformBlockIndex(e->prog, "PSC"), 2);
-        glUseProgram(e->prog);
-        for (k = 0; k < 16; k++) {
-            GLint loc = glGetUniformLocation(e->prog, k_samplers[k]);
-            if (loc >= 0)
-                glUniform1i(loc, k);
-        }
         e->vs = vk;
         e->ps = pkh;
         return e->prog;
     }
     return 0;
+}
+
+/* ── Lean programs ──
+ *
+ * The program for one draw state (nv2a_hlsl.h, Nv2aHlslPsLean), as
+ * nv2a_d3d11.c has them: the texture kinds and the alpha test written in, so
+ * the driver drops the branches and mostly the discard. Compiled and linked
+ * by a worker on a context of its own that shares objects with this one; the
+ * general program draws until then, so nothing here can hold up a frame. No
+ * second context, no lean programs. RECOMP_GPU_LEAN_SHADERS=0 turns them
+ * off; "compare" draws half a second with and half a second without, in
+ * turns, and reports what each cost the CPU and the GPU (gpu_time): the same
+ * ride for both, which two runs never are. */
+#define LEAN_SLOTS 4096
+#define LEAN_FAILED 0xFFFFFFFFu
+
+typedef struct {
+    uint64_t key;
+    GLuint   prog;              /* 0: being made; LEAN_FAILED */
+} GlLean;
+
+typedef struct LeanJob {
+    struct LeanJob *next;
+    GlLean *slot;
+    size_t vs_len, ps_len;
+    char src[1];                /* the vertex shader, then the pixel shader */
+} LeanJob;
+
+static GlLean s_lean[LEAN_SLOTS];
+static LeanJob *s_lean_head, *s_lean_tail;
+static pthread_mutex_t s_lean_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_lean_wake = PTHREAD_COND_INITIALIZER;
+static int s_lean_on;           /* 0: off; 1: the worker takes jobs */
+static SDL_Window *s_lean_win;
+static SDL_GLContext s_lean_ctx;
+static uint32_t s_lean_made, s_lean_draws, s_lean_general;
+static int s_lean_compare, s_lean_rest;     /* compare: this frame goes without */
+
+static void *lean_worker(void *unused)
+{
+    (void)unused;
+    if (SDL_GL_MakeCurrent(s_lean_win, s_lean_ctx) != 0) {
+        fprintf(stderr, "  [GL] lean shaders off: no context on the worker (%s)\n",
+                SDL_GetError());
+        __atomic_store_n(&s_lean_on, 0, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    for (;;) {
+        LeanJob *j;
+        GLuint vs, ps, prog = 0;
+
+        pthread_mutex_lock(&s_lean_lock);
+        while (!s_lean_head)
+            pthread_cond_wait(&s_lean_wake, &s_lean_lock);
+        j = s_lean_head;
+        if (!(s_lean_head = j->next))
+            s_lean_tail = NULL;
+        pthread_mutex_unlock(&s_lean_lock);
+
+        vs = compile(GL_VERTEX_SHADER, j->src, j->vs_len);
+        ps = vs ? compile(GL_FRAGMENT_SHADER, j->src + j->vs_len, j->ps_len) : 0;
+        if (vs && ps)
+            prog = link_program(vs, ps);
+        if (vs)
+            glDeleteShader(vs);
+        if (ps)
+            glDeleteShader(ps);
+        glFinish();             /* done before the other context uses it */
+        __atomic_store_n(&j->slot->prog, prog ? prog : LEAN_FAILED, __ATOMIC_RELEASE);
+        free(j);
+    }
+    return NULL;
+}
+
+/* Called once with the back end's context current, which it stays. */
+static void lean_init(void)
+{
+    const char *e = getenv("RECOMP_GPU_LEAN_SHADERS");
+    pthread_t th;
+
+    if (e && *e == '0')
+        return;
+    s_lean_compare = e && !strcmp(e, "compare");
+#if !defined(__ANDROID__) && !defined(__PROSPERO__)
+    /* GLX wants a drawable for every current context. */
+    s_lean_win = SDL_CreateWindow("nv2a_gl lean", 0, 0, 16, 16,
+                                  SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    SDL_GL_MakeCurrent(s_win, s_ctx);
+#endif
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+    s_lean_ctx = SDL_GL_CreateContext(s_lean_win ? s_lean_win : s_win);
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+    SDL_GL_MakeCurrent(s_win, s_ctx);
+    if (!s_lean_ctx) {
+        fprintf(stderr, "  [GL] lean shaders off: no second context (%s)\n", SDL_GetError());
+        return;
+    }
+    s_lean_on = 1;
+    if (pthread_create(&th, NULL, lean_worker, NULL) != 0)
+        s_lean_on = 0;
+    else
+        pthread_detach(th);
+}
+
+/* The lean program for a draw whose general one is `prog`, or `prog`. */
+static GLuint lean_for(const Nv2aHwDraw *d, const Nv2aHlslPsParams *psd, GLuint prog)
+{
+    static char src[256 * 1024];
+    struct { uint64_t vs, ps; Nv2aHlslPsLean lean; } key;
+    uint64_t h;
+    uint32_t i;
+
+    if (!__atomic_load_n(&s_lean_on, __ATOMIC_ACQUIRE) || psd->atest[3]
+        || s_lean_rest)
+        return prog;
+    s_lean_draws++;
+    memset(&key, 0, sizeof key);
+    key.vs = s_cur_vk;
+    key.ps = s_cur_pk;
+    nv2a_hlsl_ps_lean_key(psd, &key.lean);
+    h = hash64(&key, sizeof key, 0x9E3779B97F4A7C15ull) | 1u;
+    for (i = 0; i < 16; i++) {
+        GlLean *e = &s_lean[(h + i) % LEAN_SLOTS];
+
+        if (e->key == h) {
+            GLuint p = __atomic_load_n(&e->prog, __ATOMIC_ACQUIRE);
+            if (p && p != LEAN_FAILED)
+                return p;
+            break;
+        }
+        if (!e->key) {
+            int wc = 0;
+            size_t nv = d->use_vp ? nv2a_glsl_vs(d->vp, src, sizeof src, &wc)
+                                  : nv2a_glsl_vs_passthrough(src, sizeof src);
+            size_t np = nv ? nv2a_glsl_ps_lean(&s_cur_psk, &key.lean, src + nv,
+                                               sizeof src - nv) : 0;
+            LeanJob *j = np ? (LeanJob *)malloc(sizeof *j + nv + np) : NULL;
+
+            e->key = h;
+            if (!j) {
+                e->prog = LEAN_FAILED;
+                break;
+            }
+            j->next = NULL;
+            j->slot = e;
+            j->vs_len = nv;
+            j->ps_len = np;
+            memcpy(j->src, src, nv + np);
+            pthread_mutex_lock(&s_lean_lock);
+            if (s_lean_tail)
+                s_lean_tail->next = j;
+            else
+                s_lean_head = j;
+            s_lean_tail = j;
+            pthread_cond_signal(&s_lean_wake);
+            pthread_mutex_unlock(&s_lean_lock);
+            s_lean_made++;
+            break;
+        }
+    }
+    s_lean_general++;
+    return prog;
 }
 
 /* ── Textures ── */
@@ -1595,6 +1777,7 @@ static int draw_init(void)
     /* No depth clip, as the D3D11 path (and the software one) draw. */
     if (!s_es || epoxy_has_gl_extension("GL_EXT_depth_clamp"))
         glEnable(GL_DEPTH_CLAMP);
+    lean_init();
     return 1;
 }
 
@@ -1898,7 +2081,7 @@ static void draw_impl(const Nv2aHwDraw *d)
 
     MARK(5);
     /* Fixed function: NV2A's values are GL's enums. */
-    glUseProgram(prog);
+    glUseProgram(lean_for(d, &psd, prog));
     glEnable(GL_SCISSOR_TEST);
     glScissor((GLint)gpu_px(d->clip_x), (GLint)gpu_px(d->clip_y),
               (GLsizei)(gpu_px(d->clip_x + d->clip_w) - gpu_px(d->clip_x)),
@@ -2473,11 +2656,64 @@ static void do_draw(const Nv2aHwDraw *d)
     s_ns_draw += now_ns() - t0;
 }
 
+/* What the GPU spent on each frame, flip to flip (RECOMP_GL_PROFILE=1, and
+ * the lean shaders' "compare"): a timer query a frame, read some frames
+ * later. [1] is the frames "compare" drew with the general programs. */
+#define GPU_QUERIES 8
+static uint64_t s_gpu_ns[2], s_gpu_frames[2], s_gpu_cpu[2];
+
+static void gpu_time(void)
+{
+    static GLuint q[GPU_QUERIES];
+    static int state, kind[GPU_QUERIES];
+    static uint64_t n, cpu_at, cpu[GPU_QUERIES];
+    static uint64_t t_switch;
+    int k;
+
+    if (!state) {
+        state = (s_lean_compare || getenv("RECOMP_GL_PROFILE"))
+                && (s_es ? epoxy_has_gl_extension("GL_EXT_disjoint_timer_query")
+                         : epoxy_gl_version() >= 33) ? 1 : -1;
+        if (state == 1)
+            glGenQueries(GPU_QUERIES, q);
+    }
+    if (state < 0)
+        return;
+    if (n) {
+        glEndQuery(GL_TIME_ELAPSED);
+        cpu[(n - 1) % GPU_QUERIES] = s_ns_draw - cpu_at;
+    }
+    cpu_at = s_ns_draw;
+    if (s_lean_compare && now_ns() - t_switch > 500000000ull) {
+        t_switch = now_ns();
+        s_lean_rest = !s_lean_rest;
+    }
+    k = (int)(n % GPU_QUERIES);
+    if (n >= GPU_QUERIES) {
+        GLuint ready = 0;
+        glGetQueryObjectuiv(q[k], GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) {
+            GLuint64 ns = 0;
+            if (s_es)
+                glGetQueryObjectui64vEXT(q[k], GL_QUERY_RESULT, &ns);
+            else
+                glGetQueryObjectui64v(q[k], GL_QUERY_RESULT, &ns);
+            s_gpu_ns[kind[k]] += ns;
+            s_gpu_cpu[kind[k]] += cpu[k];
+            s_gpu_frames[kind[k]]++;
+        }
+    }
+    kind[k] = s_lean_rest;
+    glBeginQuery(GL_TIME_ELAPSED, q[k]);
+    n++;
+}
+
 static void do_flip(uint32_t color_va)
 {
     uint64_t t0 = now_ns();
     flip_impl(color_va);
     s_ns_flip += now_ns() - t0;
+    gpu_time();
 }
 
 /* ── The render thread ───────────────────────────────────────────────────
@@ -3134,6 +3370,25 @@ void nv2a_gl_report(void)
             (unsigned long long)s_draws, (unsigned long long)s_skipped,
             (unsigned long long)s_tex_uploads, (unsigned long long)s_compile_fail,
             (unsigned long long)s_other_thread);
+    if (s_lean_on)
+        fprintf(stderr, "  [GL] lean programs: %u made; %u of %u draws used a general one\n",
+                s_lean_made, s_lean_general, s_lean_draws);
+    {
+        static uint64_t ns[2], cpu[2], fr[2];
+        int k;
+        for (k = 0; k < 2; k++) {
+            uint64_t f = s_gpu_frames[k] - fr[k];
+            if (f)
+                fprintf(stderr, "  [GL] GPU time%s: %.2f ms a frame, %.2f ms of CPU in draws"
+                                " (%llu frames)\n",
+                        !s_lean_compare ? "" : k ? " with general programs" : " with lean programs",
+                        (double)(s_gpu_ns[k] - ns[k]) / 1e6 / (double)f,
+                        (double)(s_gpu_cpu[k] - cpu[k]) / 1e6 / (double)f, (unsigned long long)f);
+            ns[k] = s_gpu_ns[k];
+            cpu[k] = s_gpu_cpu[k];
+            fr[k] = s_gpu_frames[k];
+        }
+    }
     if (s_pack_on > 0)
         fprintf(stderr, "  [GL] texture pack: %u loaded, %u missed, %u by freed-texture tail\n",
                 s_pack_loaded, s_pack_misses, s_pack_freed);
