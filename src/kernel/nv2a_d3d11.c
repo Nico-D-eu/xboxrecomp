@@ -364,6 +364,7 @@ typedef struct ShaderJob {
     struct ShaderJob *next;
     void **slot;
     int pixel;
+    int low;                  /* a lean shader: something else draws meanwhile */
     size_t len;
     char src[1];
 } ShaderJob;
@@ -371,7 +372,28 @@ typedef struct ShaderJob {
 static CRITICAL_SECTION s_job_lock;
 static HANDLE s_job_sem;      /* one count per queued job */
 static ShaderJob *s_job_head, *s_job_tail;
+static ShaderJob *s_low_head, *s_low_tail;
+static int s_low_busy;        /* one low job at a time: the rest of the pool
+                               * stays free for shaders a draw waits for */
 static int s_async = -1;
+
+/* The next job for a worker, or NULL. */
+static ShaderJob *shader_take(void)
+{
+    ShaderJob *j;
+
+    EnterCriticalSection(&s_job_lock);
+    if ((j = s_job_head) != NULL) {
+        if (!(s_job_head = j->next))
+            s_job_tail = NULL;
+    } else if (!s_low_busy && (j = s_low_head) != NULL) {
+        if (!(s_low_head = j->next))
+            s_low_tail = NULL;
+        s_low_busy = 1;
+    }
+    LeaveCriticalSection(&s_job_lock);
+    return j;
+}
 
 static DWORD WINAPI shader_worker(LPVOID unused)
 {
@@ -380,17 +402,12 @@ static DWORD WINAPI shader_worker(LPVOID unused)
         ShaderJob *j;
 
         WaitForSingleObject(s_job_sem, INFINITE);
-        {
+        /* Until nothing is left: a wake-up that finds only low jobs while one
+         * is busy leaves them to the worker that is on it. */
+        while ((j = shader_take()) != NULL) {
             ID3DBlob *code;
             void *obj = NULL;
 
-            EnterCriticalSection(&s_job_lock);
-            j = s_job_head;
-            if (j && !(s_job_head = j->next))
-                s_job_tail = NULL;
-            LeaveCriticalSection(&s_job_lock);
-            if (!j)
-                continue;
             code = compile(j->src, j->len, j->pixel ? "ps_5_0" : "vs_5_0",
                            j->pixel ? 0 : D3DCOMPILE_IEEE_STRICTNESS);
             if (code) {
@@ -408,6 +425,11 @@ static DWORD WINAPI shader_worker(LPVOID unused)
                 ID3D10Blob_Release(code);
             }
             InterlockedExchangePointer(j->slot, obj ? obj : SHADER_FAILED);
+            if (j->low) {
+                EnterCriticalSection(&s_job_lock);
+                s_low_busy = 0;
+                LeaveCriticalSection(&s_job_lock);
+            }
             free(j);
         }
     }
@@ -416,7 +438,7 @@ static DWORD WINAPI shader_worker(LPVOID unused)
 
 /* Queue src for the worker. 0 when asynchronous creation is off or the worker
  * could not start: the caller then compiles in place. */
-static int shader_queue(void **slot, int pixel, const char *src, size_t len)
+static int shader_queue(void **slot, int pixel, int low, const char *src, size_t len)
 {
     ShaderJob *j;
 
@@ -455,15 +477,24 @@ static int shader_queue(void **slot, int pixel, const char *src, size_t len)
     j->next = NULL;
     j->slot = slot;
     j->pixel = pixel;
+    j->low = low;
     j->len = len;
     memcpy(j->src, src, len);
     *slot = SHADER_PENDING;
     EnterCriticalSection(&s_job_lock);
-    if (s_job_tail)
-        s_job_tail->next = j;
-    else
-        s_job_head = j;
-    s_job_tail = j;
+    if (low) {
+        if (s_low_tail)
+            s_low_tail->next = j;
+        else
+            s_low_head = j;
+        s_low_tail = j;
+    } else {
+        if (s_job_tail)
+            s_job_tail->next = j;
+        else
+            s_job_head = j;
+        s_job_tail = j;
+    }
     LeaveCriticalSection(&s_job_lock);
     ReleaseSemaphore(s_job_sem, 1, NULL);
     return 1;
@@ -556,7 +587,7 @@ static ID3D11VertexShader *vs_for(const Nv2aVpState *vp)
         if (writes_consts)
             s_st.vs_const_writes++;
         code = len ? compile_cached_only(s_src, len, "vs_5_0", D3DCOMPILE_IEEE_STRICTNESS) : NULL;
-        if (!code && len && shader_queue(slot, 0, s_src, len)) {
+        if (!code && len && shader_queue(slot, 0, 0, s_src, len)) {
             if (!shader_wait(slot)) {
                 last_vp = NULL;             /* ask again next draw */
                 return NULL;
@@ -626,7 +657,7 @@ static ID3D11PixelShader *ps_for(const Nv2aCombiner *c)
     } else {
         size_t len = nv2a_hlsl_ps(&key, s_src, sizeof s_src);
         ID3DBlob *code = len ? compile_cached_only(s_src, len, "ps_5_0", 0) : NULL;
-        if (!code && len && shader_queue(slot, 1, s_src, len)) {
+        if (!code && len && shader_queue(slot, 1, 0, s_src, len)) {
             if (!shader_wait(slot)) {
                 last_c = NULL;
                 return NULL;
@@ -669,6 +700,65 @@ have_ps:
     last_gen = c->gen;
     last_ps = ps;
     return ps;
+}
+
+/* The lean pixel shader for this draw (nv2a_hlsl.h), or `ps`, the general
+ * one, until it is ready. It is always made on a worker, the disk cache read
+ * included, so it never holds up a frame. RECOMP_GPU_LEAN_SHADERS=0 keeps
+ * the general shaders. */
+#define PSL_CACHE 4096
+static CacheSlot s_psl_cache[PSL_CACHE];
+static uint32_t s_psl_draws, s_psl_general, s_psl_made;
+
+static int lean_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_GPU_LEAN_SHADERS");
+        on = !(e && *e == '0');
+    }
+    return on;
+}
+
+static ID3D11PixelShader *ps_lean(const Nv2aCombiner *c, const Nv2aHlslPsParams *psd,
+                                  ID3D11PixelShader *ps)
+{
+    static const Nv2aCombiner *last_c;
+    static uint32_t last_gen;
+    static Nv2aHlslPsLean last_lean;
+    static ID3D11PixelShader *last_ps;
+    struct { Nv2aHlslPsKey ps; Nv2aHlslPsLean lean; } key;
+    void **slot;
+    void *obj;
+    int found;
+
+    if (!lean_on() || psd->atest[3])                /* or a debug view */
+        return ps;
+    s_psl_draws++;
+    memset(&key, 0, sizeof key);
+    nv2a_hlsl_ps_lean_key(psd, &key.lean);
+    if (last_ps && c == last_c && c->gen == last_gen
+            && !memcmp(&key.lean, &last_lean, sizeof last_lean))
+        return last_ps;
+    nv2a_hlsl_ps_key(c, &key.ps);
+    slot = cache_find(s_psl_cache, PSL_CACHE, hash64(&key, sizeof key, 0x9E3779B97F4A7C15ull),
+                      &found);
+    if (slot && !found) {
+        size_t len = nv2a_hlsl_ps_lean(&key.ps, &key.lean, s_src, sizeof s_src);
+        s_psl_made++;
+        if (!len || !shader_queue(slot, 1, 1, s_src, len))
+            *slot = SHADER_FAILED;
+    }
+    obj = slot ? *(void *volatile *)slot : SHADER_FAILED;
+    if (obj == SHADER_PENDING || obj == SHADER_FAILED) {
+        s_psl_general++;
+        return ps;
+    }
+    last_c = c;
+    last_gen = c->gen;
+    last_lean = key.lean;
+    last_ps = (ID3D11PixelShader *)obj;
+    return last_ps;
 }
 
 /* ── Fixed-function state objects, cached by descriptor ──────────────── */
@@ -2985,6 +3075,7 @@ static void do_draw(const Nv2aHwDraw *d)
             }
         }
     }
+    ps = ps_lean(d->comb, &psd, ps);
     if (SUCCEEDED(ID3D11DeviceContext_Map(s_ctx, (ID3D11Resource *)s_cb_psc, 0,
                                           D3D11_MAP_WRITE_DISCARD, 0, &m))) {
         memcpy(m.pData, &psd, sizeof psd);
@@ -4984,6 +5075,8 @@ void nv2a_d3d11_report(void)
                 (double)(s_st.vb_bytes - last_vb) / frames / 1024.0,
                 (double)(s_st.tex_hash_bytes - last_hash) / frames / 1024.0,
                 (double)(s_st.draw_ticks - last_ticks) * 1000.0 / (double)s_qpf.QuadPart / frames);
+        fprintf(stderr, "  [D3D11]   lean pixel shaders: %u made; %u of %u draws used a general one\n",
+                s_psl_made, s_psl_general, s_psl_draws);
         fprintf(stderr, "  [D3D11]   executor busy %.2f ms a frame (walk + execute, flip waits included)\n",
                 (double)(g_nv2a_scan_ticks - last_scan) * 1000.0 / (double)s_qpf.QuadPart / frames);
     }

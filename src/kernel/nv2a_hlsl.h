@@ -83,6 +83,23 @@ size_t nv2a_hlsl_vs_passthrough(char *buf, size_t size);
 /* The pixel shader for a combiner setup. */
 size_t nv2a_hlsl_ps(const Nv2aHlslPsKey *key, char *buf, size_t size);
 
+/* What a draw fixes that the general pixel shader above reads from its
+ * constants: which kind of texture each stage has and whether there is an
+ * alpha test. A lean shader has these written in, so the compiler drops the
+ * branches for the other kinds, the debug views and, without an alpha test,
+ * the discard -- which otherwise keeps a GPU from rejecting hidden pixels
+ * early. The picture is the same; an integrated GPU draws it in less time. */
+typedef struct {
+    uint32_t afunc;                  /* SET_ALPHA_FUNC, or 0: no test   */
+    uint8_t  kind[4], opaque[4];     /* tsc.w and tsc.z of each stage   */
+    uint8_t  zfunc[4];               /* tdz.y, for a depth texture      */
+} Nv2aHlslPsLean;
+
+void   nv2a_hlsl_ps_lean_key(const Nv2aHlslPsParams *p, Nv2aHlslPsLean *lean);
+/* The pixel shader for a combiner setup and one such draw state. */
+size_t nv2a_hlsl_ps_lean(const Nv2aHlslPsKey *key, const Nv2aHlslPsLean *lean,
+                         char *buf, size_t size);
+
 /* A colour (0xRRGGBB) that tells pixel shaders apart: RECOMP_GPU_PS_DEBUG=18
  * paints each program with its own. */
 uint32_t nv2a_hlsl_ps_tag(const Nv2aHlslPsKey *key);
