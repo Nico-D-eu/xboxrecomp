@@ -27,6 +27,7 @@
 #include "nv2a_hlsl.h"
 #include "overlay_source.h"       /* g_xbox_overlay_source */
 #include "../d3d/d3d8_swizzle.h"
+#include "../input/touch_input.h"   /* the on-screen controls */
 
 #include <SDL.h>
 #include <epoxy/gl.h>
@@ -2368,6 +2369,97 @@ static void overlay_tick(void)
     present((const uint8_t *)s_base, s_base_w, s_base_h);
 }
 
+/* The on-screen controls (src/input/touch_input.h) over the window: every
+ * shape is a round-ended line, its edge worked out in the pixel shader, so
+ * they are sharp at any size. The title's state it changes is either set
+ * again by each draw (program, blend, depth, stencil) or put back here. */
+#define TOUCH_BATCH 48
+static void touch_draw(int ww, int wh)
+{
+    static const char *vs =
+        "uniform vec4 s[144]; uniform vec2 view;\n"
+        "flat out vec4 line; flat out vec4 size; flat out vec4 col; out vec2 at;\n"
+        "void main() {\n"
+        "  line = s[gl_InstanceID * 3]; size = s[gl_InstanceID * 3 + 1]; col = s[gl_InstanceID * 3 + 2];\n"
+        "  vec2 lo = min(line.xy, line.zw) - size.x - 1.5, hi = max(line.xy, line.zw) + size.x + 1.5;\n"
+        "  at = mix(lo, hi, vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)));\n"
+        "  gl_Position = vec4(at.x / view.x * 2.0 - 1.0, 1.0 - at.y / view.y * 2.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "flat in vec4 line; flat in vec4 size; flat in vec4 col; in vec2 at; out vec4 o;\n"
+        "void main() {\n"
+        "  vec2 d = line.zw - line.xy, p = at - line.xy;\n"
+        "  float n = dot(d, d), t = n > 0.0 ? clamp(dot(p, d) / n, 0.0, 1.0) : 0.0;\n"
+        "  float r = length(p - d * t), a = clamp(size.x - r + 0.5, 0.0, 1.0);\n"
+        "  if (size.y > 0.0) a *= clamp(r - size.y + 0.5, 0.0, 1.0);\n"
+        "  o = vec4(col.rgb, col.a * a);\n"
+        "}\n";
+    static GLuint prog, vao;
+    static GLint u_s, u_view;
+    static int state;                       /* 0 not made, 1 made, -1 failed */
+    XboxTouchShape shapes[XBOX_TOUCH_MAX_SHAPES];
+    int n, i, k;
+
+    xbox_TouchSetView(ww, wh);
+    if (state < 0 || (n = xbox_TouchShapes(shapes, XBOX_TOUCH_MAX_SHAPES)) == 0)
+        return;
+    if (!state) {
+        const char *head = s_es ? "#version 320 es\nprecision highp float;\nprecision highp int;\n"
+                                : "#version 330 core\n";
+        char *src = (char *)malloc(4096);
+        GLuint v = 0, f = 0;
+        GLint ok = 0;
+        if (src) {
+            snprintf(src, 4096, "%s%s", head, vs);
+            v = compile(GL_VERTEX_SHADER, src, strlen(src));
+            snprintf(src, 4096, "%s%s", head, fs);
+            f = compile(GL_FRAGMENT_SHADER, src, strlen(src));
+        }
+        free(src);
+        if (v && f) {
+            prog = glCreateProgram();
+            glAttachShader(prog, v);
+            glAttachShader(prog, f);
+            glLinkProgram(prog);
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        }
+        if (v) glDeleteShader(v);
+        if (f) glDeleteShader(f);
+        state = ok ? 1 : -1;
+        if (!ok) {
+            fprintf(stderr, "  [GL] on-screen controls: the shader failed to build, not drawn\n");
+            return;
+        }
+        u_s = glGetUniformLocation(prog, "s");
+        u_view = glGetUniformLocation(prog, "view");
+        glGenVertexArrays(1, &vao);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(prog);
+    glUniform2f(u_view, (float)ww, (float)wh);
+    glBindVertexArray(vao);
+    for (i = 0; i < n; i += TOUCH_BATCH) {
+        float v[TOUCH_BATCH * 12];
+        int m = n - i < TOUCH_BATCH ? n - i : TOUCH_BATCH;
+        for (k = 0; k < m; k++) {
+            const XboxTouchShape *t = &shapes[i + k];
+            float *o = &v[k * 12];
+            o[0] = t->x0; o[1] = t->y0; o[2] = t->x1; o[3] = t->y1;
+            o[4] = t->radius; o[5] = t->inner; o[6] = o[7] = 0;
+            o[8] = t->r; o[9] = t->g; o[10] = t->b; o[11] = t->a;
+        }
+        glUniform4fv(u_s, m * 3, v);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, m);
+    }
+    glBindVertexArray(s_vao);
+    glUseProgram(0);
+}
+
 /* One-window mode: a finished frame (texture tex, sw x sh) onto the window,
  * letterboxed to its shape and flipped (row 0 of a surface is the top, GL's
  * window origin is the bottom), then swapped. Scissor and colour mask are the
@@ -2412,6 +2504,7 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glBlitFramebuffer(0, 0, sw, sh, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    touch_draw(ww, wh);
     {   /* RECOMP_GL_WINSHOT=<flip>: the window's own pixels at that flip, as
          * gl_winshot.ppm (bottom row first, as GL reads them), to check
          * this path without a screen grab. */

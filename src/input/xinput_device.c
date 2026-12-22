@@ -12,6 +12,7 @@
 
 #include "xinput_xbox.h"
 #include "keyboard.h"
+#include "touch_input.h"
 #include "input_map.h"
 #include "mkb_input.h"
 #include <stdio.h>
@@ -638,6 +639,18 @@ void xbox_InputInit(void)
     SDL_UnlockJoysticks();
 }
 
+/* A button down or a stick well off its centre: the pad is being played, so
+ * the on-screen controls get out of the way. */
+static int pad_in_use(const XBOX_GAMEPAD *g)
+{
+    int i, v = g->wButtons != 0;
+
+    for (i = 0; i < 8; i++)
+        v |= g->bAnalogButtons[i] > 100;
+    return v || abs(g->sThumbLX) > 16000 || abs(g->sThumbLY) > 16000
+             || abs(g->sThumbRX) > 16000 || abs(g->sThumbRY) > 16000;
+}
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
@@ -648,8 +661,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     SDL_GameController *c = controller_for_port_locked(dwPort);
     if (!c) {
         SDL_UnlockJoysticks();
-        if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
-            return ERROR_SUCCESS;
+        if (dwPort == 0) {
+            /* The keyboard, the on-screen controls, or both. */
+            int held = xbox_InputKeyboardPoll(pState);
+            if (!held && xbox_TouchActive()) {
+                memset(pState, 0, sizeof *pState);
+                pState->dwPacketNumber = ++g_packet[0];
+                held = 1;
+            }
+            if (held) {
+                xbox_TouchMerge(&pState->Gamepad);
+                return ERROR_SUCCESS;
+            }
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -696,8 +720,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
     SDL_UnlockJoysticks();
 
-    if (dwPort == 0)
+    if (dwPort == 0) {
+        if (pad_in_use(&pState->Gamepad))
+            xbox_TouchPadUsed();
         keyboard_merge(pState);
+        xbox_TouchMerge(&pState->Gamepad);
+    }
     return ERROR_SUCCESS;
 }
 

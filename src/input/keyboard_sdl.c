@@ -10,6 +10,7 @@
  * keycode, so the one map means the same keys on both.
  */
 #include "keyboard_sdl.h"
+#include "touch_input.h"
 #include "keyboard.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,6 +147,28 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
          * sends as keys (A) got through, never its sticks or D-pad. */
         xbox_InputRescanControllers();
         return;
+    case SDL_FINGERDOWN:
+    case SDL_FINGERMOTION:
+    case SDL_FINGERUP:
+        /* On-screen controls. A trackpad's fingers are not on the screen.
+         * SDL gives 0..1 of the window. */
+        if (SDL_GetTouchDeviceType(ev->tfinger.touchId) == SDL_TOUCH_DEVICE_INDIRECT_RELATIVE
+            || SDL_GetTouchDeviceType(ev->tfinger.touchId) == SDL_TOUCH_DEVICE_INDIRECT_ABSOLUTE)
+            return;
+        {
+            SDL_Window *w = SDL_GetWindowFromID(ev->tfinger.windowID);
+            int ww = 0, wh = 0;
+            if (w)
+                SDL_GL_GetDrawableSize(w, &ww, &wh);
+            if (ww <= 0 || wh <= 0)
+                return;
+            xbox_TouchSetView(ww, wh);
+            xbox_TouchFinger((int64_t)ev->tfinger.fingerId,
+                             ev->type == SDL_FINGERDOWN ? XBOX_TOUCH_DOWN
+                             : ev->type == SDL_FINGERUP ? XBOX_TOUCH_UP : XBOX_TOUCH_MOVE,
+                             ev->tfinger.x * (float)ww, ev->tfinger.y * (float)wh);
+        }
+        return;
     case SDL_KEYDOWN:
         /* Auto-repeat would only re-set a held key; dropping it keeps the
          * trace to real edges. */
@@ -181,6 +204,9 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
         return;
     case SDL_MOUSEBUTTONDOWN:
     case SDL_MOUSEBUTTONUP:
+        /* A finger is not a mouse button too. */
+        if (ev->button.which == SDL_TOUCH_MOUSEID)
+            return;
         /* Mouse buttons are in the same table, for bindings that name
          * them. SDL captures the mouse while a button is down, so the
          * release arrives even outside the window. */
@@ -194,8 +220,10 @@ void xbox_InputSdlEvent(const SDL_Event *ev)
          * for ever (Cmd-Tab, Mission Control, Cmd-H, Cmd-M). */
         if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST
             || ev->window.event == SDL_WINDOWEVENT_HIDDEN
-            || ev->window.event == SDL_WINDOWEVENT_MINIMIZED)
+            || ev->window.event == SDL_WINDOWEVENT_MINIMIZED) {
             xbox_InputKeysClear();
+            xbox_TouchClear();
+        }
         return;
     }
 }

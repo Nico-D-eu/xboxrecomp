@@ -47,6 +47,7 @@
 #include <unistd.h>
 
 #include "video_player.h"
+#include "touch_input.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
 
@@ -452,6 +453,17 @@ int xbox_HostWindowMain(int (*guest_main)(void))
      * game controllers; the input layer then only reads them. */
     xbox_InputSetMainPump(1);
     xbox_InputSdlInit();
+    {   /* On-screen controls: the GL back end draws them, on its own window
+         * only. Shown at once on a phone or tablet; a pad hides them. */
+        int show = one_window ? 0 : -1, ww = 0, wh = 0;
+#if defined(__ANDROID__)
+        if (one_window && !SDL_IsAndroidTV())
+            show = 1;
+#endif
+        SDL_GL_GetDrawableSize(win, &ww, &wh);
+        xbox_TouchSetView(ww, wh);
+        xbox_TouchSetPresent(show);
+    }
     s_running = 1;
     if (!start_guest()) {
         fprintf(stderr, "  [FBWIN] cannot start the guest thread; running headless\n");
