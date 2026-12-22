@@ -2753,6 +2753,9 @@ static void do_draw(const Nv2aHwDraw *d)
  * the lean shaders' "compare"): a timer query a frame, read some frames
  * later. [1] is the frames "compare" drew with the general programs. */
 #define GPU_QUERIES 8
+#ifndef GL_TIME_ELAPSED                 /* ES: GL_EXT_disjoint_timer_query's, */
+#define GL_TIME_ELAPSED 0x88BF          /* the same number and calls */
+#endif
 static uint64_t s_gpu_ns[2], s_gpu_frames[2], s_gpu_cpu[2];
 
 static void gpu_time(void)
@@ -2761,12 +2764,18 @@ static void gpu_time(void)
     static int state, kind[GPU_QUERIES];
     static uint64_t n, cpu_at, cpu[GPU_QUERIES];
     static uint64_t t_switch;
+    /* An extension's function on ES, so not in its headers. */
+    static void (*result64)(GLuint, GLenum, uint64_t *);
     int k;
 
     if (!state) {
         state = (s_lean_compare || getenv("RECOMP_GL_PROFILE"))
                 && (s_es ? epoxy_has_gl_extension("GL_EXT_disjoint_timer_query")
                          : epoxy_gl_version() >= 33) ? 1 : -1;
+        result64 = (void (*)(GLuint, GLenum, uint64_t *))
+            SDL_GL_GetProcAddress(s_es ? "glGetQueryObjectui64vEXT" : "glGetQueryObjectui64v");
+        if (!result64)
+            state = -1;
         if (state == 1)
             glGenQueries(GPU_QUERIES, q);
     }
@@ -2786,11 +2795,8 @@ static void gpu_time(void)
         GLuint ready = 0;
         glGetQueryObjectuiv(q[k], GL_QUERY_RESULT_AVAILABLE, &ready);
         if (ready) {
-            GLuint64 ns = 0;
-            if (s_es)
-                glGetQueryObjectui64vEXT(q[k], GL_QUERY_RESULT, &ns);
-            else
-                glGetQueryObjectui64v(q[k], GL_QUERY_RESULT, &ns);
+            uint64_t ns = 0;
+            result64(q[k], GL_QUERY_RESULT, &ns);
             s_gpu_ns[kind[k]] += ns;
             s_gpu_cpu[kind[k]] += cpu[k];
             s_gpu_frames[kind[k]]++;
