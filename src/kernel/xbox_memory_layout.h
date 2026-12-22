@@ -249,6 +249,14 @@ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
  * resolve into the contiguous window). For the pushbuffer executor. */
 uint32_t xbox_Nv2aFenceWordVa(void);
 
+/* RECOMP_FENCE_EXACT=1: the fence word, PGRAPH 0x400B10 and DMA_GET say what
+ * the walk has executed, not what the title has submitted. D3D then queues
+ * software methods (NO_OPERATION with a value) for the GPU to answer, so it
+ * needs nv2a_pb_set_software_method (nv2a_backend.h). */
+int xbox_Nv2aFenceExact(void);
+/* The walk ran a semaphore release: show it to the title at once. */
+void xbox_Nv2aFenceRelease(uint32_t value);
+
 void xbox_MemoryLayoutShutdown(void);
 
 /**

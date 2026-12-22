@@ -4690,8 +4690,22 @@ static int ke_is_event_header(uint32_t va)
 
 static void ke_event_before_wait(uint32_t va, HANDLE h)
 {
-    if (h && ke_is_event_header(va) && BRIDGE_MEM32(va + 4) == 0)
+    if (h && ke_is_event_header(va) && BRIDGE_MEM32(va + 4) == 0) {
         ResetEvent(h);
+        if (BRIDGE_MEM32(va + 4) != 0)     /* set meanwhile, by a device */
+            SetEvent(h);
+    }
+}
+
+/* KeSetEvent for a device model's own thread: no guest registers or stack. */
+void xbox_SetGuestEvent(uint32_t va)
+{
+    HANDLE h = ke_dispatcher_handle(va);
+
+    if (ke_is_event_header(va))
+        BRIDGE_MEM32(va + 4) = 1;
+    if (h)
+        SetEvent(h);
 }
 
 static void ke_event_after_wait(uint32_t va)

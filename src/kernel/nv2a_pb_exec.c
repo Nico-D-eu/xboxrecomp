@@ -3133,6 +3133,34 @@ void nv2a_pb_set_semaphore_target(uint32_t guest_va)
     nv2a_up_set_semaphore_target(guest_va);
 }
 
+static void (*s_software_method)(uint32_t value);
+
+static volatile uint32_t s_flips_done;
+static HANDLE volatile s_flip_event;
+
+uint32_t nv2a_pb_flips_done(void)
+{
+    return s_flips_done;
+}
+
+uint32_t nv2a_pb_wait_flips(uint32_t swaps, uint32_t ms)
+{
+    ULONGLONG t0 = GetTickCount64();
+
+    if (!s_flip_event)
+        s_flip_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    /* The event may be set for an earlier swap, so the count decides; the
+     * short wait covers a set just before the event existed. */
+    while ((int32_t)(s_flips_done - swaps) < 0 && GetTickCount64() - t0 < ms)
+        WaitForSingleObject(s_flip_event, 2);
+    return s_flips_done;
+}
+
+void nv2a_pb_set_software_method(void (*fn)(uint32_t value))
+{
+    s_software_method = fn;
+}
+
 void nv2a_pb_exec_walk_begin(void)
 {
     if (exec_upstream())
@@ -3340,16 +3368,17 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
     }
     if (nv2a_comb_method(&s_comb, method, param))
         return;
+    if (method == 0x0100 && param && s_software_method) {   /* NO_OPERATION */
+        s_software_method(param);
+        return;
+    }
     if (method == 0x1D70) {
         /* BACK_END_WRITE_SEMAPHORE_RELEASE: D3D's fence. Released here, as
          * the walk executes it, for the fence mirror to report -- and into
          * the semaphore word itself when a project named it
          * (nv2a_pb_set_semaphore_target). SET_SEMAPHORE_OFFSET is not added:
          * in X-Men Legends it held 0xFF000000 at times. */
-        extern volatile uint32_t g_nv2a_sem_released;
-        extern volatile int g_nv2a_sem_seen;
-        g_nv2a_sem_released = param;
-        g_nv2a_sem_seen = 1;
+        xbox_Nv2aFenceRelease(param);
         if (s_sem_va)
             *(volatile uint32_t *)((uint8_t *)xbox_GetMemoryOffset() + s_sem_va) = param;
     }
@@ -3652,6 +3681,9 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
             }
         }
         s_gpu.flip_read = s_gpu.flip_write;
+        s_flips_done = s_gpu.flips;
+        if (s_flip_event)
+            SetEvent(s_flip_event);
         /* And this is a completed swap, which is what a title's own swap
          * counter counts -- see xbox_Nv2aFrameCounterFlip. */
         xbox_Nv2aFrameCounterFlip();

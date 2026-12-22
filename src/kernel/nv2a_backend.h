@@ -127,4 +127,18 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
  * the semaphore context DMA object through RAMIN. */
 void nv2a_pb_set_semaphore_target(uint32_t guest_va);
 
+/* D3D's software methods: a NO_OPERATION with a value stops the GPU there and
+ * interrupts the CPU, where the title's handler does what the value asks
+ * (patch a recorded pushbuffer, set the event a thread sleeps on). fn does
+ * that work instead, on the walk's thread and at the same point of the
+ * stream, so the walk goes on with it done. It is not a guest thread: fn
+ * must not run guest code. NULL, the default, leaves them no-ops. */
+void nv2a_pb_set_software_method(void (*fn)(uint32_t value));
+
+/* Swaps the walk has finished, the FLIP_STALL's wait included; and a wait,
+ * for a title thread, until it has finished `swaps` of them or `ms` pass.
+ * Returns the count. */
+uint32_t nv2a_pb_flips_done(void);
+uint32_t nv2a_pb_wait_flips(uint32_t swaps, uint32_t ms);
+
 #endif /* NV2A_BACKEND_H */

@@ -81,6 +81,7 @@ static int s_scan_enabled = -1;
 /* Clears the NV2A request bits (xbox_memory_layout.c); called every 256
  * words while the DMA walk executes, so kickoffs are answered mid-walk. */
 extern void xbox_Nv2aAckBusyBits(void);
+extern int xbox_Nv2aFenceExact(void);
 static uint32_t s_ack_tick;
 
 /* Either switch, read once. The answer "not set" has to be cached as well as
@@ -341,6 +342,7 @@ static void pb_run_body(uint32_t end_va)
     uint32_t start_va, va;
     uint32_t words = 0, jumps = 0, unknown = 0;
     int outside = 0, in_call = 0, need_wrap, stop = 0;
+    int exact = s_exec_enabled && xbox_Nv2aFenceExact();
     uint32_t call_ret = 0, followed = 0, left_ring = 0;
 
     if (!pb_walk_enabled())
@@ -419,7 +421,9 @@ static void pb_run_body(uint32_t end_va)
         s_cur_in_ring = ring;
         if (ring) {
             s_cur_va = va;                    /* everything before is consumed */
-            if ((words & 1023u) == 0)
+            /* Exact fences: D3D reads GET to decide whether a command can
+             * still be changed, so it has to be right for each one. */
+            if (exact || (words & 1023u) == 0)
                 pb_scan_get(0);
         }
         w = *(const uint32_t *)(mem + va);

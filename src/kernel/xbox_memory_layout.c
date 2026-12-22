@@ -1423,6 +1423,37 @@ uint32_t xbox_Nv2aFenceWordVa(void)
 volatile uint32_t g_nv2a_sem_released;
 volatile int g_nv2a_sem_seen;
 
+int xbox_Nv2aFenceExact(void)
+{
+    static int exact = -1;
+
+    if (exact < 0) {
+        const char *e = getenv("RECOMP_FENCE_EXACT");
+        const char *gpu = getenv("RECOMP_GPU");
+        /* The other executor (nv2a_pb_exec_upstream.c) reports no releases. */
+        exact = e && *e && strcmp(e, "0") && getenv("RECOMP_PB_EXEC")
+                && !(gpu && strcmp(gpu, "upstream") == 0);
+    }
+    return exact;
+}
+
+void xbox_Nv2aFenceRelease(uint32_t value)
+{
+    uint32_t va;
+
+    g_nv2a_sem_released = value;
+    g_nv2a_sem_seen = 1;
+    if (!xbox_Nv2aFenceExact())
+        return;
+    /* Everything the walk did before it has to be visible first. */
+    MemoryBarrier();
+    if (g_nv2a_memory)
+        *(volatile uint32_t *)((uint8_t *)g_nv2a_memory + 0x400B10) = value;
+    va = xbox_Nv2aFenceWordVa();
+    if (va)
+        *(volatile uint32_t *)((uintptr_t)va + g_memory_offset) = value;
+}
+
 static void fence_mirrors_tick(void)
 {
     for (int i = 0; i < g_fence_mirror_count; i++) {
@@ -1454,22 +1485,12 @@ static void fence_mirrors_tick(void)
              * submitted count only until the first release is seen, and
              * whenever the executor is off.
              *
-             * Opt-in (RECOMP_FENCE_EXACT) for now: in Amped 2 boot stalls at
-             * frame 306 with it, D3D waiting on a fence the walk never runs. */
-            static int exact = -1;
-            if (exact < 0)
-                exact = getenv("RECOMP_PB_EXEC") && getenv("RECOMP_FENCE_EXACT");
-            if (g_nv2a_sem_seen && exact) {
-                put = g_nv2a_sem_released;
-                /* PGRAPH 0x400B10 echoes the semaphore: D3D's wait-for-idle
-                 * (Amped 2 sub_0031E780, taken when the ring is short of
-                 * space) spins until its low five bits match the fence word.
-                 * Nothing set it, so with honest fences that path -- never
-                 * reached while every fence read as complete -- hung boot at
-                 * frame 306. */
-                if (g_nv2a_memory)
-                    *(volatile uint32_t *)((uint8_t *)g_nv2a_memory + 0x400B10) = put;
-            }
+             * Opt-in (RECOMP_FENCE_EXACT): the title's D3D then queues
+             * software methods, and stalls unless the project answers them
+             * (nv2a_pb_set_software_method). xbox_Nv2aFenceRelease then
+             * writes the word as each release happens. */
+            if (g_nv2a_sem_seen && xbox_Nv2aFenceExact())
+                continue;
             if (*fence != put)
                 *fence = put;
         }
