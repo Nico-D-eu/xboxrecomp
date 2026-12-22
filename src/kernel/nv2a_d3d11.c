@@ -915,6 +915,7 @@ typedef struct {
      * ago it was drawn. */
     uint64_t mem_sig;
     uint32_t sig_frame;
+    int bars_due;            /* shown since it was last drawn into (clear_wide_bars) */
 } RtEntry;
 
 static uint64_t rt_mem_sig(const RtEntry *e)
@@ -1044,6 +1045,7 @@ static RtEntry *rt_get(uint32_t va, uint32_t w, uint32_t h)
         ID3D11DeviceContext_CopySubresourceRegion(s_ctx, (ID3D11Resource *)n.tex, 0,
                 0, 0, 0, (ID3D11Resource *)e->tex, 0, &box);
         n.drawn_frame = e->drawn_frame;
+        n.bars_due = e->bars_due;
         rt_release(e);
         *e = n;
         return e;
@@ -2229,6 +2231,37 @@ static float tex_depth_max(uint32_t color)
     }
 }
 
+/* Wide screens (RECOMP_ASPECT): the project keeps the title's 2D at 16:9
+ * proportions in the middle, so a screen drawn only by 2D (a menu over a
+ * full-screen picture) may not reach the sides, and what the surface held
+ * there frames ago would show. Clear the strips outside the middle 16:9 when
+ * the title first draws into a surface that has been shown; 3D covers them
+ * anyway. Not at the present itself: a loading screen is drawn once and shown
+ * many times, and would lose its sides. RECOMP_ASPECT_BARS=0 keeps them. */
+static void clear_wide_bars(RtEntry *rt)
+{
+    extern double xbox_AspectRatio(double window_aspect);
+    static int bars = -1;
+    uint32_t w = gpu_px(rt->w), h = gpu_px(rt->h);
+    double a;
+
+    rt->bars_due = 0;
+    if (!s_ctx1 || w * 9 <= h * 15 || w * 9 >= h * 17)
+        return;
+    if (bars < 0) {
+        const char *e = getenv("RECOMP_ASPECT_BARS");
+        bars = !(e && *e == '0');
+    }
+    a = xbox_AspectRatio(0);
+    if (bars && a > 0) {
+        const float black[4] = { 0, 0, 0, 1 };
+        LONG side = (LONG)((double)w * (1.0 - (16.0 / 9.0) / a) * 0.5);
+        D3D11_RECT r[2] = { { 0, 0, side, (LONG)h }, { (LONG)w - side, 0, (LONG)w, (LONG)h } };
+        if (side > 0)
+            ID3D11DeviceContext1_ClearView(s_ctx1, (ID3D11View *)rt->rtv, black, r, 2);
+    }
+}
+
 /* Bind colour and depth targets for `d`. Returns the surface size in *w, *h
  * and the colour entry (NULL for a depth-only pass); 0 if there is nothing
  * to draw into. */
@@ -2244,6 +2277,8 @@ static int bind_targets(const Nv2aHwDraw *d, uint32_t *w, uint32_t *h, RtEntry *
         rt = rt_get(d->color_va, *w, *h);
         if (!rt)
             return 0;
+        if (rt->bars_due)
+            clear_wide_bars(rt);
         *w = rt->w;
         *h = rt->h;
         rtv = rt->rtv;
@@ -2893,6 +2928,8 @@ static void do_clear(const Nv2aHwDraw *d, uint32_t flags, uint32_t color,
         if (rt) {
             float c[4];
             D3D11_RECT r;
+            if (rt->bars_due)
+                clear_wide_bars(rt);
             unpack_argb(color, c);
             r.left = (LONG)gpu_px(d->clip_x);
             r.top = (LONG)gpu_px(d->clip_y);
@@ -3886,28 +3923,8 @@ static int present_frame(RtEntry *rt, uint32_t w, uint32_t h)
     present_shot();
     IDXGISwapChain1_Present(s_swap, 0, 0);
     s_last_present_ms = GetTickCount64();
-    /* Wide screens (RECOMP_ASPECT): the project keeps the title's 2D at 16:9
-     * proportions in the middle, so a screen drawn only by 2D (a menu over a
-     * full-screen picture) no longer reaches the sides, and what the surface
-     * held there frames ago would show. Clear the strips outside the middle
-     * 16:9 of the surface just shown, before the title draws into it again;
-     * 3D covers them anyway. RECOMP_ASPECT_BARS=0 keeps them. */
-    if (rt && s_ctx1 && w * 9 > h * 15 && w * 9 < h * 17) {
-        extern double xbox_AspectRatio(double window_aspect);
-        static int bars = -1;
-        double a = xbox_AspectRatio(0);
-        if (bars < 0) {
-            const char *e = getenv("RECOMP_ASPECT_BARS");
-            bars = !(e && *e == '0');
-        }
-        if (bars && a > 0) {
-            const float black[4] = { 0, 0, 0, 1 };
-            LONG side = (LONG)((double)w * (1.0 - (16.0 / 9.0) / a) * 0.5);
-            D3D11_RECT r[2] = { { 0, 0, side, (LONG)h }, { (LONG)w - side, 0, (LONG)w, (LONG)h } };
-            if (side > 0)
-                ID3D11DeviceContext1_ClearView(s_ctx1, (ID3D11View *)rt->rtv, black, r, 2);
-        }
-    }
+    if (rt)
+        rt->bars_due = 1;
     return 1;
 }
 

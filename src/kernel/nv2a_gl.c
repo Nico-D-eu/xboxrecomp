@@ -56,6 +56,7 @@ typedef struct {
     GLuint   obj;            /* texture (colour) or renderbuffer (depth) */
     uint32_t used;           /* LRU tick */
     uint32_t drawn;          /* last frame drawn or cleared into */
+    int      bars_due;       /* shown since it was last drawn into (clear_wide_bars) */
 } GlSurface;
 
 static int        s_state;   /* 0 not tried, 1 up, -1 off or failed */
@@ -343,6 +344,8 @@ static GlSurface *surface_find(GlSurface *tab, uint32_t va)
     return NULL;
 }
 
+static void clear_wide_bars(GlSurface *e);
+
 /* Attach what a draw or clear writes; the size it has, in *w, *h. */
 static int bind_targets(const Nv2aHwDraw *d, int want_color, int want_depth,
                         uint32_t *w, uint32_t *h)
@@ -355,6 +358,8 @@ static int bind_targets(const Nv2aHwDraw *d, int want_color, int want_depth,
     if (want_color) {
         surface_dims(d, d->pitch, color_bpp(d->format), w, h);
         rt = surface(s_color, d->color_va, *w, *h, 1);
+        if (rt && rt->bars_due)
+            clear_wide_bars(rt);
     } else if (want_depth) {
         GlSurface *c = d->color_va ? surface_find(s_color, d->color_va) : NULL;
         if (c) {
@@ -2259,11 +2264,13 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
 
 /* Wide screens (RECOMP_ASPECT): the project keeps the title's 2D at 16:9
  * proportions in the middle, so a screen drawn only by 2D (a menu over a
- * full-screen picture) no longer reaches the sides, and what the surface held
- * there frames ago would show. Clear the strips outside the middle 16:9 of
- * the surface just shown, before the title draws into it again; 3D covers
- * them anyway. RECOMP_ASPECT_BARS=0 keeps them. (nv2a_d3d11.c does the same.) */
-static void clear_wide_bars(const GlSurface *e)
+ * full-screen picture) may not reach the sides, and what the surface held
+ * there frames ago would show. Clear the strips outside the middle 16:9 when
+ * the title first draws into a surface that has been shown; 3D covers them
+ * anyway. Not at the present itself: a loading screen is drawn once and shown
+ * many times, and would lose its sides. RECOMP_ASPECT_BARS=0 keeps them.
+ * (nv2a_d3d11.c does the same.) */
+static void clear_wide_bars(GlSurface *e)
 {
     extern double xbox_AspectRatio(double window_aspect);
     static int bars = -1;
@@ -2272,6 +2279,7 @@ static void clear_wide_bars(const GlSurface *e)
     GLboolean scissor, cm[4];
     double a;
 
+    e->bars_due = 0;
     if ((int64_t)sw * 9 <= (int64_t)sh * 15 || (int64_t)sw * 9 >= (int64_t)sh * 17)
         return;
     if (bars < 0) {
@@ -2391,7 +2399,7 @@ static void flip_impl(uint32_t color_va)
                 shots = v && atoi(v) > 0;
             }
             if (!shots) {
-                clear_wide_bars(e);
+                e->bars_due = 1;
                 return;        /* else read back too, for RECOMP_GL_SHOT */
             }
         }
@@ -2419,7 +2427,7 @@ static void flip_impl(uint32_t color_va)
     s_pbo_w[k] = sw;
     s_pbo_h[k] = sh;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
-    clear_wide_bars(e);             /* after the read: GL keeps the order */
+    e->bars_due = 1;
 
     /* Show the one started at the last flip. */
     j = k ^ 1;
