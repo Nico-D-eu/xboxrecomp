@@ -45,6 +45,20 @@
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
+/* The title fills the ring, then moves PUT, and reuses what lies behind GET.
+ * So the walk must read PUT before the words, and the words before it
+ * publishes GET. x86 keeps both orders by itself; ARM does not. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#if defined(_M_ARM64)
+#define PB_ORDER() __dmb(_ARM64_BARRIER_ISH)
+#else
+#define PB_ORDER() _ReadWriteBarrier()
+#endif
+#else
+#define PB_ORDER() __atomic_thread_fence(__ATOMIC_ACQ_REL)
+#endif
+
 #define PB_MAX_METHODS 4096
 
 static struct { uint32_t method, subch, count; } s_seen[PB_MAX_METHODS];
@@ -124,6 +138,7 @@ static void pb_scan_get(int ack_flush)
 {
     if (!s_get_reg || !s_cur_in_ring || !s_cur_va)
         return;
+    PB_ORDER();
     *s_get_reg = s_cur_va & 0x0FFFFFFFu;
     if (ack_flush && s_flush_reg)
         *s_flush_reg &= ~0x00010000u;
@@ -291,6 +306,7 @@ void nv2a_pb_run(uint32_t put_va)
 {
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
+    PB_ORDER();
     pb_run_body(put_va);
     QueryPerformanceCounter(&b);
     g_nv2a_scan_ticks += b.QuadPart - a.QuadPart;
