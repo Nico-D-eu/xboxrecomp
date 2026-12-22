@@ -751,9 +751,22 @@ static inline RecompXmm XMM_SCALAR_BITS(uint32_t bits) {
 }
 
 /* -- guest memory --
- * Addresses are guest VAs, so they go through MEM32 like every other
- * access. Done lane-wise, which is also unaligned-safe for movups. */
+ * Addresses are guest VAs, so they go through XBOX_PTR like every other
+ * access; the forms are the unaligned ones, for movups. On x86-64 the 16
+ * bytes move at once: four 4-byte moves into the union, read back whole by
+ * the next operation, miss store-to-load forwarding every time. */
 
+#if defined(_M_X64) || defined(__x86_64__)
+static inline RecompXmm XMM_MEM(uint32_t addr) {
+    RecompXmm r;
+    _mm_storeu_ps(r.f, _mm_loadu_ps((const float *)XBOX_PTR(addr)));
+    return r;
+}
+
+static inline void XMM_STORE(uint32_t addr, RecompXmm v) {
+    _mm_storeu_ps((float *)XBOX_PTR(addr), _mm_loadu_ps(v.f));
+}
+#else
 static inline RecompXmm XMM_MEM(uint32_t addr) {
     RecompXmm r;
     r.u[0] = MEM32(addr);      r.u[1] = MEM32(addr + 4);
@@ -765,6 +778,7 @@ static inline void XMM_STORE(uint32_t addr, RecompXmm v) {
     MEM32(addr)      = v.u[0]; MEM32(addr + 4)  = v.u[1];
     MEM32(addr + 8)  = v.u[2]; MEM32(addr + 12) = v.u[3];
 }
+#endif
 
 /* movlps/movhps move 8 bytes into or out of one half, leaving the
  * other half alone. */
@@ -819,10 +833,9 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
  *    against an independent scalar reference over NaN, infinity and
  *    denormal lanes, which is where the predicates' unordered
  *    behaviour actually shows up.
- * XMM_SHUFFLE stays scalar below: SHUFPS takes a compile-time
- * immediate, MSVC rejects _mm_shuffle_ps with a variable one, and the
- * lifter's literal lands here through a function parameter -- the
- * same reason PSHUFW kept its lane loop. */
+ * XMM_SHUFFLE is a macro below: SHUFPS takes a compile-time immediate and
+ * MSVC rejects _mm_shuffle_ps with a variable one, so the lifter's literal
+ * has to reach it without passing through a parameter. */
 /* These instructions deliberately approximate and treat denormals as zero.
  * Exact division changes Newton refinement and zero-mask idioms. Kept out
  * of the branch below: the scalar .ss forms are lifter output in their own
@@ -1021,18 +1034,22 @@ static inline RecompXmm XMM_UNPACK_HIGH(RecompXmm a, RecompXmm b) {
 
 #endif /* x86-64 XMM intrinsics */
 
-/** shufps: lanes 0-1 selected out of `a`, lanes 2-3 out of `b`. Scalar on
- * every host: the immediate selects a lane index per output lane, MSVC
- * takes _mm_shuffle_ps only with a compile-time constant, and the lifter's
- * literal reaches this through a parameter. At real call sites the
- * compiler inlines the literal and folds the loop to the same moves the
- * instruction would make. */
-static inline RecompXmm XMM_SHUFFLE(RecompXmm a, RecompXmm b, uint32_t imm) {
+/** shufps: lanes 0-1 selected out of `a`, lanes 2-3 out of `b`. The scalar
+ * form takes any immediate; on x86-64 XMM_SHUFFLE is the instruction, and
+ * its immediate has to be a constant, as the lifter's always is. */
+static inline RecompXmm recomp_xmm_shuffle(RecompXmm a, RecompXmm b, uint32_t imm) {
     RecompXmm r;
     r.u[0] = a.u[(imm >> 0) & 3u]; r.u[1] = a.u[(imm >> 2) & 3u];
     r.u[2] = b.u[(imm >> 4) & 3u]; r.u[3] = b.u[(imm >> 6) & 3u];
     return r;
 }
+#if defined(_M_X64) || defined(__x86_64__)
+static inline __m128 recomp_xmm_128(RecompXmm a) { return _mm_loadu_ps(a.f); }
+#define XMM_SHUFFLE(a, b, imm) \
+    RECOMP_XM_FROM128(_mm_shuffle_ps(recomp_xmm_128(a), recomp_xmm_128(b), (imm)))
+#else
+#define XMM_SHUFFLE(a, b, imm) recomp_xmm_shuffle((a), (b), (imm))
+#endif
 
 /* ================================================================
  * Flag computation helpers

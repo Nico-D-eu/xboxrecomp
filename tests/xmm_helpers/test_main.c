@@ -20,9 +20,9 @@
  * failing -- see lane_equal below. The conversions take a directed sweep
  * of the rounding corners (exact halves for cvtps2dq's round-to-nearest-
  * even, the +-2^31 boundary, int->float ties at 2^24), and XMM_SHUFFLE
- * -- which stayed scalar, MSVC refusing a runtime immediate for shufps
- * -- is swept across all 256 immediates so its lane table stays pinned
- * too.
+ * -- a macro, since shufps takes only a compile-time immediate -- is
+ * expanded for all 256 of them. Guest loads and stores are checked at
+ * every alignment, with the bytes around a store left alone.
  *
  * Exit codes: 0 every comparison held; 1 a mismatch (printed); 77 the
  * header took the scalar fallback, so there is nothing to compare. */
@@ -31,6 +31,8 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+
+ptrdiff_t g_xbox_mem_offset;            /* the runtime's; set below */
 
 static uint64_t rng = 0x2545F4914F6CDD1Dull;
 static uint64_t nxt(void) {
@@ -201,8 +203,6 @@ static inline uint32_t REF_MOVEMASK(RecompXmm a) {
     return ((a.u[0] >> 31) & 1u) | (((a.u[1] >> 31) & 1u) << 1)
          | (((a.u[2] >> 31) & 1u) << 2) | (((a.u[3] >> 31) & 1u) << 3);
 }
-/* Stays scalar in the header; pinned here so the lane table cannot
- * drift silently. */
 static inline RecompXmm REF_SHUFFLE(RecompXmm a, RecompXmm b, uint32_t imm) {
     RecompXmm r;
     r.u[0] = a.u[(imm >> 0) & 3u]; r.u[1] = a.u[(imm >> 2) & 3u];
@@ -384,15 +384,39 @@ int main(void) {
 
     /* shufps: every immediate, both operands random. */
     {
-        unsigned imm;
-        for (imm = 0; imm < 256; imm++) {
-            long i;
-            for (i = 0; i < 400; i++) {
-                RecompXmm a = rndx(), b = rndx();
-                comparex("XMM_SHUFFLE", REF_SHUFFLE(a, b, imm),
-                         XMM_SHUFFLE(a, b, imm));
+        long i;
+        for (i = 0; i < 400; i++) {
+            RecompXmm a = rndx(), b = rndx();
+#define SHUF1(k)  comparex("XMM_SHUFFLE", REF_SHUFFLE(a, b, (k)), XMM_SHUFFLE(a, b, (k)));
+#define SHUF4(k)  SHUF1(k) SHUF1((k) + 1) SHUF1((k) + 2) SHUF1((k) + 3)
+#define SHUF16(k) SHUF4(k) SHUF4((k) + 4) SHUF4((k) + 8) SHUF4((k) + 12)
+#define SHUF64(k) SHUF16(k) SHUF16((k) + 16) SHUF16((k) + 32) SHUF16((k) + 48)
+            SHUF64(0) SHUF64(64) SHUF64(128) SHUF64(192)
+        }
+    }
+
+    /* movaps/movups to and from guest memory, at every alignment. */
+    {
+        static uint8_t mem[64], want[64];
+        ptrdiff_t saved = g_xbox_mem_offset;
+        long i;
+        g_xbox_mem_offset = (ptrdiff_t)(uintptr_t)mem;
+        for (i = 0; i < 20000; i++) {
+            uint32_t at = (uint32_t)(nxt() % 49);
+            RecompXmm v = rndx(), back;
+            int k;
+            for (k = 0; k < 64; k++) mem[k] = want[k] = (uint8_t)nxt();
+            memcpy(&back, mem + at, 16);
+            comparex("XMM_MEM", back, XMM_MEM(at));
+            memcpy(want + at, &v, 16);
+            XMM_STORE(at, v);
+            checks++;
+            if (memcmp(mem, want, 64)) {
+                failures++;
+                if (failures <= 10) printf("FAIL XMM_STORE\n");
             }
         }
+        g_xbox_mem_offset = saved;
     }
 
     /* cvtps2dq / cvttps2dq: randoms plus the rounding corners. */
