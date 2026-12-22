@@ -2262,6 +2262,131 @@ static void clear_wide_bars(RtEntry *rt)
     }
 }
 
+/* RECOMP_GPU_TIMING=1: where the GPU's time goes. A timestamp each time the
+ * render target changes and one at the present; every 5 s a line gives the
+ * milliseconds a frame for each kind of target (size, colour or depth only).
+ * The gaps the GPU spends waiting for commands count too, so read it from a
+ * run the GPU limits. Off, it costs one test a draw. */
+#define GT_FRAMES 8
+#define GT_MARKS  64
+#define GT_KINDS  24
+typedef struct { uint32_t w, h, kind; } GtKey;     /* kind: 0 depth only, 1 colour, 2 present */
+static struct {
+    ID3D11Query *dis, *ts[GT_MARKS + 1];
+    GtKey key[GT_MARKS];
+    int n, pending;
+} s_gt[GT_FRAMES];
+static struct { GtKey k; double ms; uint32_t passes; } s_gt_sum[GT_KINDS];
+static int s_gt_on = -1, s_gt_cur, s_gt_open;
+static uint32_t s_gt_seen;
+static ULONGLONG s_gt_said;
+
+static void gt_collect(int slot)
+{
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj;
+    UINT64 t[GT_MARKS + 1];
+    int i, k;
+
+    if (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_gt[slot].dis, &dj, sizeof dj,
+                                    D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+        return;
+    for (i = 0; i <= s_gt[slot].n; i++)
+        if (ID3D11DeviceContext_GetData(s_ctx, (ID3D11Asynchronous *)s_gt[slot].ts[i], &t[i],
+                                        sizeof t[i], D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+            return;
+    s_gt[slot].pending = 0;
+    if (dj.Disjoint || !dj.Frequency)
+        return;
+    s_gt_seen++;
+    for (i = 0; i < s_gt[slot].n; i++) {
+        for (k = 0; k < GT_KINDS && s_gt_sum[k].passes; k++)
+            if (!memcmp(&s_gt_sum[k].k, &s_gt[slot].key[i], sizeof(GtKey)))
+                break;
+        if (k == GT_KINDS)
+            continue;
+        s_gt_sum[k].k = s_gt[slot].key[i];
+        s_gt_sum[k].ms += (double)(t[i + 1] - t[i]) * 1000.0 / (double)dj.Frequency;
+        s_gt_sum[k].passes++;
+    }
+}
+
+static void gt_mark(uint32_t kind, uint32_t w, uint32_t h)
+{
+    GtKey key;
+    int i, n;
+
+    if (s_gt_on < 0) {
+        const char *e = getenv("RECOMP_GPU_TIMING");
+        s_gt_on = e && *e && *e != '0';
+    }
+    if (!s_gt_on)
+        return;
+    if (!s_gt_open) {
+        if (s_gt[s_gt_cur].pending)
+            return;                                 /* the GPU is that far behind */
+        if (!s_gt[s_gt_cur].dis) {
+            D3D11_QUERY_DESC qd = { D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
+            ID3D11Device_CreateQuery(s_dev, &qd, &s_gt[s_gt_cur].dis);
+            qd.Query = D3D11_QUERY_TIMESTAMP;
+            for (i = 0; i <= GT_MARKS; i++)
+                ID3D11Device_CreateQuery(s_dev, &qd, &s_gt[s_gt_cur].ts[i]);
+            if (!s_gt[s_gt_cur].dis || !s_gt[s_gt_cur].ts[GT_MARKS]) {
+                s_gt_on = 0;
+                return;
+            }
+        }
+        ID3D11DeviceContext_Begin(s_ctx, (ID3D11Asynchronous *)s_gt[s_gt_cur].dis);
+        s_gt[s_gt_cur].n = 0;
+        s_gt_open = 1;
+    }
+    memset(&key, 0, sizeof key);
+    key.kind = kind; key.w = w; key.h = h;
+    n = s_gt[s_gt_cur].n;
+    if (n && !memcmp(&s_gt[s_gt_cur].key[n - 1], &key, sizeof key))
+        return;
+    if (n == GT_MARKS)
+        return;
+    s_gt[s_gt_cur].key[n] = key;
+    ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_gt[s_gt_cur].ts[n]);
+    s_gt[s_gt_cur].n = n + 1;
+}
+
+/* The frame's last command is in: close it, and add up the finished ones. */
+static void gt_frame(void)
+{
+    ULONGLONG now;
+    int i;
+
+    if (s_gt_on <= 0)
+        return;
+    if (s_gt_open) {
+        ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_gt[s_gt_cur].ts[s_gt[s_gt_cur].n]);
+        ID3D11DeviceContext_End(s_ctx, (ID3D11Asynchronous *)s_gt[s_gt_cur].dis);
+        s_gt[s_gt_cur].pending = 1;
+        s_gt_open = 0;
+        s_gt_cur = (s_gt_cur + 1) % GT_FRAMES;
+    }
+    for (i = 0; i < GT_FRAMES; i++)
+        if (s_gt[i].pending)
+            gt_collect(i);
+    now = GetTickCount64();
+    if (now - s_gt_said >= 5000 && s_gt_seen) {
+        double all = 0.0;
+        static const char *const what[] = { "depth", "colour", "present" };
+        for (i = 0; i < GT_KINDS; i++)
+            all += s_gt_sum[i].ms;
+        fprintf(stderr, "  [GPUTIME] %.2f ms a frame over %u:", all / s_gt_seen, s_gt_seen);
+        for (i = 0; i < GT_KINDS && s_gt_sum[i].passes; i++)
+            fprintf(stderr, " %s %ux%u %.2f (%.1f passes)", what[s_gt_sum[i].k.kind],
+                    s_gt_sum[i].k.w, s_gt_sum[i].k.h, s_gt_sum[i].ms / s_gt_seen,
+                    (double)s_gt_sum[i].passes / s_gt_seen);
+        fprintf(stderr, "\n");
+        memset(s_gt_sum, 0, sizeof s_gt_sum);
+        s_gt_seen = 0;
+        s_gt_said = now;
+    }
+}
+
 /* Bind colour and depth targets for `d`. Returns the surface size in *w, *h
  * and the colour entry (NULL for a depth-only pass); 0 if there is nothing
  * to draw into. */
@@ -2293,6 +2418,8 @@ static int bind_targets(const Nv2aHwDraw *d, uint32_t *w, uint32_t *h, RtEntry *
         return 0;
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, rtv ? 1 : 0, rtv ? &rtv : NULL,
                                            ds ? ds->dsv : NULL);
+    if (s_gt_on)
+        gt_mark(rt != NULL, *w, *h);
     *out_rt = rt;
     return 1;
 }
@@ -3893,6 +4020,8 @@ static int present_frame(RtEntry *rt, uint32_t w, uint32_t h)
         memcpy(m.pData, uv, sizeof uv);
         ID3D11DeviceContext_Unmap(s_ctx, (ID3D11Resource *)s_blit_cb, 0);
     }
+    if (s_gt_on)
+        gt_mark(2, s_bb_w, s_bb_h);
     ID3D11DeviceContext_OMSetRenderTargets(s_ctx, 1, &s_bb_rtv, NULL);
     ID3D11DeviceContext_OMSetBlendState(s_ctx, NULL, NULL, 0xFFFFFFFFu);
     ID3D11DeviceContext_OMSetDepthStencilState(s_ctx, NULL, 0);
@@ -3921,6 +4050,7 @@ static int present_frame(RtEntry *rt, uint32_t w, uint32_t h)
     overlay_compose(rt, w, h, &vp);
     hud_draw(rt ? rt->w : w, rt ? rt->h : h);
     present_shot();
+    gt_frame();
     IDXGISwapChain1_Present(s_swap, 0, 0);
     s_last_present_ms = GetTickCount64();
     if (rt)
