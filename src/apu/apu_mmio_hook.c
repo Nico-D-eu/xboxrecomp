@@ -15,6 +15,18 @@
  * platform's MMIO hook is active, so define it before the #if guard. */
 MCPXAPUState *g_apu_state = NULL;
 
+/* The register model without the trap, for xbox_SetDirectMmio: what the hook
+ * below does with an access once it has decoded the instruction. */
+uint32_t apu_direct_read32(uint32_t va)
+{
+    return (uint32_t)mcpx_apu_mmio_read(g_apu_state, va - 0xFE800000u, 4);
+}
+
+void apu_direct_write32(uint32_t va, uint32_t value)
+{
+    mcpx_apu_mmio_write(g_apu_state, va - 0xFE800000u, value, 4);
+}
+
 /* The MMIO hook is an x86-64 instruction decoder. On Windows the title's VEH
  * hands it the CONTEXT; on POSIX x86-64 xbox_PosixMmioFault hands it the
  * registers copied out of the signal's ucontext_t (mmio_ctx_t). An arm64

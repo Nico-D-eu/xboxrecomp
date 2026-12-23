@@ -4319,6 +4319,35 @@ ptrdiff_t xbox_GetMemoryOffset(void)
     return g_memory_offset;
 }
 
+static uint32_t g_direct_base, g_direct_size;
+static uint32_t (*g_direct_read32)(uint32_t va);
+static void (*g_direct_write32)(uint32_t va, uint32_t value);
+
+void xbox_SetDirectMmio(uint32_t base, uint32_t end,
+                        uint32_t (*read32)(uint32_t va),
+                        void (*write32)(uint32_t va, uint32_t value))
+{
+    g_direct_base = base;
+    g_direct_size = read32 && write32 ? end - base : 0;
+    g_direct_read32 = read32;
+    g_direct_write32 = write32;
+}
+
+uint32_t xbox_MmioRead32(uint32_t va)
+{
+    if (va - g_direct_base < g_direct_size)
+        return g_direct_read32(va);
+    return *(volatile uint32_t *)((uintptr_t)va + g_memory_offset);
+}
+
+void xbox_MmioWrite32(uint32_t va, uint32_t value)
+{
+    if (va - g_direct_base < g_direct_size)
+        g_direct_write32(va, value);
+    else
+        *(volatile uint32_t *)((uintptr_t)va + g_memory_offset) = value;
+}
+
 /* ── Dynamic heap allocator ────────────────────────────────
  *
  * Simple bump allocator for MmAllocateContiguousMemory and similar.
