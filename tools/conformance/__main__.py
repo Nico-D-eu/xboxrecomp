@@ -272,6 +272,9 @@ def main_with_args(argv, allow_container=True):
                          "against their own machine code")
     ap.add_argument("--xbe-limit", type=int, default=40,
                     help="how many candidate functions to take (default 40)")
+    ap.add_argument("--local-registers", action="store_true",
+                    help="with --xbe: lift as tools.recomp --local-registers "
+                         "does (tools/recomp/local_regs.py)")
     args = ap.parse_args(argv)
 
     vcvars = _find_vcvars()
@@ -585,7 +588,8 @@ def _run_xbe(vcvars, workdir, runtime_inc, args):
     if not entries:
         print("found no self-contained functions to compare", file=sys.stderr)
         return 1
-    lifted, rejected = xbe_run.lift(data, sections, needed)
+    lifted, rejected = xbe_run.lift(data, sections, needed,
+                                     args.local_registers)
     have = {va for va, _, _ in lifted}
     # An entry is only usable if everything it calls lifted cleanly too.
     callable_ = [row for row in lifted
@@ -601,7 +605,7 @@ def _run_xbe(vcvars, workdir, runtime_inc, args):
 
     with open(os.path.join(workdir, "xbe_harness.c"), "w") as f:
         f.write(xbe_run.harness_source(os.path.abspath(args.xbe), sections,
-                                       lifted, callable_))
+                                       lifted, callable_, args.local_registers))
     if use_docker:
         # Built with the real MSVC, so the harness keeps its windows.h,
         # __asm {} and __try/__except exactly as written -- porting those to
@@ -643,8 +647,14 @@ def _run_xbe(vcvars, workdir, runtime_inc, args):
             cmd = [exe, os.path.abspath(args.xbe)]
             if skips:
                 cmd.append(",".join(f"{va:08X}" for va in skips))
-            run = subprocess.run(cmd, capture_output=True, text=True,
-                                 timeout=600)
+            # Windows puts the process's own heap and stacks at random, at
+            # times across the title's addresses. The image is then mapped in
+            # part or not at all, and the mismatches mean nothing: again.
+            for _attempt in range(25):
+                run = subprocess.run(cmd, capture_output=True, text=True,
+                                     timeout=600)
+                if not re.search(r"mapped nothing|section skipped", run.stdout):
+                    break
         started = re.findall(r"@RUN ([0-9A-Fa-f]{8})", run.stdout)
         if run.returncode in (0, 1):
             break
