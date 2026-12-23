@@ -455,6 +455,29 @@ py -3 -m tools.recomp "default.xbe" --all --split 1000
 
 This produces `recomp_0000.c` through `recomp_0022.c` (23 files for Burnout 3).
 
+### Registers in Locals
+
+The register model above costs speed. Every guest register is a thread-local in
+memory, and a store through `MEM32` may alias it, so the C compiler loads and
+stores it around every instruction. `--local-registers` (with `--split`) gives
+each function C locals of the same names instead. They are written back to
+`g_eax` and the rest only where control leaves the function: at a call, at a
+return, and around a helper that reads the register file. The x87 stack is named
+the same way along straight runs of code.
+
+```bash
+py -3 -m tools.recomp "default.xbe" --all --split 250 --local-registers
+```
+
+What a function hands to another is the same as without it, so old and new files
+can be mixed, and hand-written functions keep using `g_eax`. A debugger, or a
+crash handler that prints `g_eax`, sees the values from the last call and not
+those of the last instruction. Functions that call `setjmp` are left alone.
+
+`tools/recomp/local_regs.py` does the work and also runs on files that already
+exist. `python -m tools.conformance.gen_diff` runs every function of two trees
+against each other ([Conformance Testing](../technical/conformance-testing.md)).
+
 ## Code Size
 
 The translation is intentionally verbose -- it prioritizes correctness over readability. Each x86 instruction becomes 1-3 lines of C. For Burnout 3:
@@ -474,6 +497,7 @@ py -3 -m tools.recomp "path/to/default.xbe" --all --split 1000
 Options:
 - `--all`: translate all detected functions (default: only translate functions reachable from entry point)
 - `--split N`: maximum functions per output file
+- `--local-registers`: keep the guest's registers in C locals (see above)
 - `--output-dir <dir>`: where to write generated files (default: `src/game/recomp/gen/`)
 - `--verbose`: print per-function translation progress
 

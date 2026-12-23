@@ -1479,7 +1479,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     /* Skip garbage VAs outside code section + kernel thunk range */ \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1487,7 +1487,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1505,7 +1505,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; break; \
+        g_esp = (saved_esp); g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1513,7 +1513,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
 } while(0)
 
 /* Caller cleanup: a failed call pops only its return address. */
@@ -1525,7 +1525,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1533,7 +1533,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1551,7 +1551,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; break; \
+        g_esp = (saved_esp); g_eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1560,7 +1560,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
 } while(0)
 
 /* Caller cleanup: a failed call pops only its return address. */
@@ -1572,7 +1572,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1581,7 +1581,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1615,6 +1615,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
  * ================================================================ */
 
 #ifdef RECOMP_GENERATED_CODE
+#ifndef RECOMP_LOCAL_REGS
 #define eax g_eax
 #define ecx g_ecx
 #define edx g_edx
@@ -1622,6 +1623,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
 #define ebx g_ebx
 #define esi g_esi
 #define edi g_edi
+#endif
 
 /* ================================================================
  * MMX register file
@@ -2093,6 +2095,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 
 #endif /* x86-64 MMX intrinsics */
 
+#ifndef RECOMP_LOCAL_REGS
 #define xmm0 g_xmm0
 #define xmm1 g_xmm1
 #define xmm2 g_xmm2
@@ -2101,6 +2104,8 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 #define xmm5 g_xmm5
 #define xmm6 g_xmm6
 #define xmm7 g_xmm7
+#endif
+#ifndef RECOMP_LOCAL_REGS
 #define mm0 g_mm0
 #define mm1 g_mm1
 #define mm2 g_mm2
@@ -2109,6 +2114,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 #define mm5 g_mm5
 #define mm6 g_mm6
 #define mm7 g_mm7
+#endif
 /* ebp is NOT global - it's local in each function.
  * For __SEH_prolog/epilog, use g_seh_ebp to bridge. */
 #endif
@@ -2160,6 +2166,24 @@ void recomp_reached(int kind, uint32_t va);
     if (!_reached) { _reached = 1; recomp_reached((_kind), (_va)); } } while (0)
 #else
 #define RECOMP_REACHED(_kind, _va) ((void)0)
+#endif
+
+/* A hardware register at an address the translator knows (local_regs.py).
+ * The title registers the device's functions with xbox_SetDirectMmio; until
+ * then, and outside their range, this is the plain access that traps. */
+uint32_t xbox_MmioRead32(uint32_t va);
+void     xbox_MmioWrite32(uint32_t va, uint32_t value);
+#define RECOMP_MMIO_READ32(va)     xbox_MmioRead32(va)
+#define RECOMP_MMIO_WRITE32(va, v) xbox_MmioWrite32((va), (v))
+
+#ifdef RECOMP_LOCAL_REGS
+/* This file's functions keep the registers in locals of these names and the
+ * guest memory base in _mem (tools/recomp/local_regs.py). RECOMP_RO marks a
+ * register the function never writes: it is no lvalue, so a write that was
+ * overlooked does not compile. */
+#define RECOMP_RO(r) (+(r))
+#undef XBOX_PTR
+#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _mem)
 #endif
 
 #endif /* RECOMP_TYPES_H */

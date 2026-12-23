@@ -285,6 +285,14 @@ def main():
                              "a loop that makes no kernel call; it costs a "
                              "load and a branch per edge when the lock is "
                              "off. Off by default: edges stay bare")
+    parser.add_argument("--local-registers", action=argparse.BooleanOptionalAction,
+                        default=False,
+                        help="Keep the guest's registers and x87 stack in C "
+                             "locals inside each function, and write them "
+                             "back only where control leaves it. The code "
+                             "runs a good deal faster; a debugger no longer "
+                             "sees them in g_eax and the rest between calls. "
+                             "Only with --split. Off by default")
     parser.add_argument("--seh-prolog", metavar="ADDR",
                         help="Address of __SEH_prolog (hex). Auto-detected if omitted")
     parser.add_argument("--seh-epilog", metavar="ADDR",
@@ -364,6 +372,7 @@ def main():
             "icall_sites.json"),
         back_edge_yield=args.back_edge_yield,
         entry_stubs=args.entry_stubs,
+        local_registers=args.local_registers,
     )
 
     t_load = time.time() - t0
