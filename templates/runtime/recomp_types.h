@@ -193,6 +193,13 @@ extern uint32_t g_xbox_code_hi;
 #  define RECOMP_TLS _Thread_local
 #endif
 
+/* Out of line, so the usual case stays small where it is inlined. */
+#if defined(_MSC_VER)
+#  define RECOMP_COLD __declspec(noinline)
+#else
+#  define RECOMP_COLD __attribute__((noinline, unused))
+#endif
+
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
 
@@ -346,8 +353,13 @@ static inline int64_t RECOMP_IDIV(int64_t n, int32_t d) {
  * PC narrows the significand only; the exponent keeps the register's range.
  * So a plain (float) cast is right only inside float's range -- outside it,
  * it would turn a large intermediate into inf (and inf*0 into NaN) or flush a
- * tiny one to 0, where the x87 carries on. Those go the long way. */
-static inline double recomp_fp_round24(double x) {
+ * tiny one to 0, where the x87 carries on. Those go the long way.
+ *
+ * This runs after every guest float operation, so the usual case is one cast
+ * and one test, on the exponent of the result: 2..254 is a cast that was
+ * exact in range. (1 is left out: FLT_MIN itself can be the cast of a value
+ * just below it, which 24 bits would have held.) */
+RECOMP_COLD static double recomp_fp_round24_far(double x) {
     double ax = fabs(x);
     int e;
     if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) || ax == 0.0
@@ -356,7 +368,15 @@ static inline double recomp_fp_round24(double x) {
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
 }
+static inline double recomp_fp_round24(double x) {
+    float f = (float)x;
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return ((bits >> 23) & 0xFFu) - 2u < 253u || x == 0.0 ? (double)f : recomp_fp_round24_far(x);
+}
 #define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+/* The same with the control word in a local (tools/recomp/local_regs.py). */
+#define RECOMP_FP_PCW(cw, x) (((cw) & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
