@@ -324,6 +324,16 @@ extern RECOMP_TLS uint16_t g_fp_cc;
  * flags (bits 0-5) are not modelled and read as clear, as the x87 status
  * word's exception byte is not. */
 extern RECOMP_TLS uint32_t g_mxcsr;
+/* div and idiv: 64 bits by 32. Nearly every dividend is 32 bits that cdq or an
+ * xor of edx widened, and a host's 64-bit division is two to four times as
+ * slow as its 32-bit one. */
+static inline uint64_t RECOMP_UDIV(uint64_t n, uint32_t d) {
+    return (n >> 32) ? n / d : (uint32_t)n / d;
+}
+static inline int64_t RECOMP_IDIV(int64_t n, int32_t d) {
+    return n == (int32_t)n && d != -1 ? (int32_t)n / d : n / d;
+}
+
 /* x87 precision control (control word bits 8-9). The stack is double-backed,
  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
  * Xbox runs with -- rounds every arithmetic result to float. A title that
