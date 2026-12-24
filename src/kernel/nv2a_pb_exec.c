@@ -517,13 +517,22 @@ static void note_texture_use(void)
 
 static void note_unhandled(uint32_t method, uint32_t param)
 {
-    int i;
+    /* Where each method was found last; the report sorts the list, so the
+     * entry is checked. Hundreds of them arrive with every draw. */
+    static uint16_t at[0x2000 / 4];
+    int i = at[(method / 4) & (0x2000 / 4 - 1)];
 
     s_gpu.unhandled_total++;
+    if (i < s_unhandled_count && s_unhandled[i].method == method) {
+        s_unhandled[i].count++;
+        s_unhandled[i].last_param = param;
+        return;
+    }
     for (i = 0; i < s_unhandled_count; i++) {
         if (s_unhandled[i].method == method) {
             s_unhandled[i].count++;
             s_unhandled[i].last_param = param;
+            at[(method / 4) & (0x2000 / 4 - 1)] = (uint16_t)i;
             return;
         }
     }
@@ -3191,6 +3200,80 @@ int nv2a_pb_exec_flip_poll(void)
     return exec_upstream() ? nv2a_up_exec_flip_poll() : 0;
 }
 
+/* The last methods, so a state write that makes no sense can be shown in
+ * context (nv2a_pb_exec_method). A run counts as one. */
+#define METHOD_RING 32u
+static struct { uint32_t subch, method, param; } s_ring[METHOD_RING];
+static unsigned s_ring_pos;
+
+static void ring_note(uint32_t subch, uint32_t method, uint32_t param)
+{
+    unsigned i = s_ring_pos++ % METHOD_RING;
+    s_ring[i].subch = subch;
+    s_ring[i].method = method;
+    s_ring[i].param = param;
+}
+
+/* The words of one command at once, for what comes in long runs: indices,
+ * vertices in the pushbuffer, shader constants and programs. Returns 0 for
+ * anything else, which then goes to nv2a_pb_exec_method word by word; what a
+ * word does is the same either way. */
+int nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                     const uint32_t *param, uint32_t count)
+{
+    uint32_t i, room;
+
+    if (subch != 0 || count < 2 || exec_upstream())
+        return 0;
+    if (noninc) {
+        switch (method) {
+        case NV097_ARRAY_ELEMENT16:
+            if (s_gpu.prim && s_gpu.idx_count < NV_MAX_INDICES) {
+                uint32_t *out = &s_gpu.idx[s_gpu.idx_count];
+                room = (uint32_t)(NV_MAX_INDICES - s_gpu.idx_count) / 2;
+                if (room > count)
+                    room = count;
+                for (i = 0; i < room; i++) {
+                    uint32_t two = param[i];
+                    out[i * 2] = two & 0xFFFFu;
+                    out[i * 2 + 1] = two >> 16;
+                }
+                s_gpu.idx_count += room * 2;
+            }
+            break;
+        case NV097_INLINE_ARRAY:
+            if (s_gpu.prim && s_gpu.inline_count < NV_MAX_INLINE) {
+                room = (uint32_t)(NV_MAX_INLINE - s_gpu.inline_count);
+                if (room > count)
+                    room = count;
+                memcpy(&s_gpu.inline_buf[s_gpu.inline_count], param, room * 4);
+                s_gpu.inline_count += room;
+            }
+            break;
+        default:
+            return 0;
+        }
+        ring_note(subch, method, param[count - 1]);
+        return 1;
+    }
+    /* SET_TRANSFORM_PROGRAM (0x0B00) and SET_TRANSFORM_CONSTANT (0x0B80), 32
+     * words each. */
+    if (method >= 0x0B00u && method + count * 4 <= 0x0C00u) {
+        for (i = 0; i < count; i++)
+            nv2a_vp_method(&s_vp, method + i * 4, param[i]);
+        ring_note(subch, method + (count - 1) * 4, param[count - 1]);
+        return 1;
+    }
+    return 0;
+}
+
+/* The combiner's registers lie in these three ranges. */
+static int comb_register(uint32_t method)
+{
+    return method - 0x0260u < 0x0050u || method - 0x0A60u < 0x0080u
+        || method - 0x1E20u < 0x0060u;
+}
+
 void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
 {
     static int inited;
@@ -3217,12 +3300,8 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
      * context: a depth function outside 0x200..0x207 (seen in play as
      * 0xBC2F3242 -- a float) means the stream was misread before it. */
     {
-        static struct { uint32_t subch, method, param; } ring[24];
-        static unsigned pos, reported;
-        ring[pos % 24].subch = subch;
-        ring[pos % 24].method = method;
-        ring[pos % 24].param = param;
-        pos++;
+        static unsigned reported;
+        ring_note(subch, method, param);
         if (method == 0x0354 && (param < 0x200 || param > 0x207) && reported < 6) {
             unsigned k;
             reported++;
@@ -3293,10 +3372,10 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
                 }
             }
             fprintf(stderr, "  [GPU] last methods (oldest first):\n");
-            for (k = 0; k < 24; k++) {
-                unsigned i = (pos + k) % 24;
+            for (k = 0; k < METHOD_RING; k++) {
+                unsigned i = (s_ring_pos + k) % METHOD_RING;
                 fprintf(stderr, "  [GPU]   subch %u method 0x%04X = 0x%08X\n",
-                        ring[i].subch, ring[i].method, ring[i].param);
+                        s_ring[i].subch, s_ring[i].method, s_ring[i].param);
             }
             fflush(stderr);
         }
@@ -3366,7 +3445,7 @@ void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param)
         note_unhandled(method, param);
         return;
     }
-    if (nv2a_comb_method(&s_comb, method, param))
+    if (comb_register(method) && nv2a_comb_method(&s_comb, method, param))
         return;
     if (method == 0x0100 && param && s_software_method) {   /* NO_OPERATION */
         s_software_method(param);

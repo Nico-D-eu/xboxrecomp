@@ -75,6 +75,8 @@ static uint32_t s_tot_calls;
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                            const uint32_t *param, uint32_t count);
 extern void nv2a_pb_exec_report(void);
 extern void nv2a_pb_exec_walk_begin(void);   /* the flip hold's vblank sample */
 
@@ -593,8 +595,16 @@ static void pb_run_body(uint32_t end_va)
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
 
-            uint32_t i;
-            for (i = 0; i < count && va < limit; i++) {
+            uint32_t i = 0;
+            /* All of it is here, and nobody counts: long runs in one go. */
+            if (s_exec_enabled && !s_scan_enabled && va + count * 4 <= limit
+                    && nv2a_pb_exec_run(subch, method, noninc,
+                                        (const uint32_t *)(mem + va), count)) {
+                i = count;
+                va += count * 4;
+                words += count;
+            }
+            for (; i < count && va < limit; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
                 /* The survey's table is a linear search per method word --
                  * half the executor thread's time once the GPU backend made

@@ -494,6 +494,31 @@ static uint64_t hash64(const void *data, size_t n, uint64_t h)
     return h;
 }
 
+/* hash64 for memory by the megabyte: four lanes, so that a step need not wait
+ * for the one before it. For "has this changed" only; the values differ from
+ * hash64's, which name files in the shader cache. */
+static uint64_t hash_mem(const void *data, size_t n, uint64_t h)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t a = h, b = h + 1, c = h + 2, d = h + 3;
+    size_t i = 0;
+
+    for (; i + 32 <= n; i += 32) {
+        uint64_t v[4];
+        memcpy(v, p + i, 32);
+        a = (a ^ v[0]) * 0x9E3779B97F4A7C15ull; a ^= a >> 29;
+        b = (b ^ v[1]) * 0x9E3779B97F4A7C15ull; b ^= b >> 29;
+        c = (c ^ v[2]) * 0x9E3779B97F4A7C15ull; c ^= c >> 29;
+        d = (d ^ v[3]) * 0x9E3779B97F4A7C15ull; d ^= d >> 29;
+    }
+    {
+        uint64_t lanes[4];
+        lanes[0] = a; lanes[1] = b; lanes[2] = c; lanes[3] = d;
+        h = hash64(lanes, sizeof lanes, h);
+    }
+    return hash64(p + i, n - i, h);
+}
+
 /* 64 spans of 64 bytes: has a large texture been rewritten? */
 static uint64_t hash_sparse(const uint8_t *p, size_t n)
 {
@@ -501,10 +526,10 @@ static uint64_t hash_sparse(const uint8_t *p, size_t n)
     size_t k, step;
 
     if (n <= 4096)
-        return hash64(p, n, h);
+        return hash_mem(p, n, h);
     step = (n - 64) / 63;
     for (k = 0; k < 64; k++)
-        h = hash64(p + k * step, 64, h);
+        h = hash_mem(p + k * step, 64, h);
     return h;
 }
 
