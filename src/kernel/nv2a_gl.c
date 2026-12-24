@@ -167,6 +167,7 @@ static int draw_init(void);
  *   test reports 0 or VIS_ES_ANY;
  * - no depth clamp (an extension on ES);
  * - glDrawBuffers and glClearDepthf in place of their desktop forms. */
+static int s_no_vis;        /* the driver can't do visibility tests, see do_zpass */
 static int s_es;
 #define VIS_ES_ANY 0x10000u
 #define GL_RGBA8_FMT  (s_es ? GL_RGBA : GL_BGRA)
@@ -266,6 +267,12 @@ static int init(void)
     draw_init();
     fprintf(stderr, "  [GL] back end up: %s, OpenGL %s\n",
             (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+    {
+        const char *r = (const char *)glGetString(GL_RENDERER);
+        s_no_vis = r && strncmp(r, "D3D12", 5) == 0 && !getenv("RECOMP_GL_VIS");
+        if (s_no_vis)
+            fprintf(stderr, "  [GL] Mesa's D3D12 driver: no visibility tests\n");
+    }
     return 1;
 }
 
@@ -3393,7 +3400,11 @@ static void do_zpass(int on)
         s_vis_last = s_vis_open;
         s_vis_open = NULL;
     }
-    if (!on)
+    /* Mesa's D3D12 driver (WSL; seen in 25.2.8) can call itself until the
+     * stack is gone when a visibility test is running, on a level with many
+     * lamps. A report without a test says "nothing seen". RECOMP_GL_VIS=1
+     * tests anyway. */
+    if (!on || s_no_vis)
         return;
     vis_poll();
     for (i = 0; i < VIS_SLOTS && s_vis[i].state; i++)
