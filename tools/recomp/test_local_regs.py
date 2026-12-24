@@ -174,5 +174,20 @@ def test_a_sound_chip_register_is_a_call_and_other_addresses_are_not():
     assert "MEM32(0xFEC0012Cu) = eax;" in out
 
 
+def test_a_sound_chip_register_written_as_a_negative_number():
+    out = local_regs.direct_mmio("    edx = MEM32(-25034736);\n    MEM32(-25033988) = MEM32(-25033988) | 1;\n"
+                                 "    MEM32(-17825468) = edx;\n")
+    assert "edx = RECOMP_MMIO_READ32(0xFE820010u);" in out
+    assert "RECOMP_MMIO_WRITE32(0xFE8202FCu, RECOMP_MMIO_READ32(0xFE8202FCu) | 1);" in out
+    assert "MEM32(-17825468) = edx;" in out
+
+
+def test_a_store_through_a_register_asks_only_where_the_chip_is_named():
+    chip = "void sub_00010000(void)\n{\n    ebx = 0xFE820400u;\n    MEM32(ebx) = edx;\n}\n"
+    other = "void sub_00020000(void)\n{\n    ebx = 0x00400000u;\n    MEM32(ebx) = edx;\n}\n"
+    out = local_regs.direct_mmio(chip + other)
+    assert out == chip.replace("MEM32(ebx) = edx;", "RECOMP_MMIO_WRITE32(ebx, edx);") + other
+
+
 def test_it_is_off_unless_asked_for():
     assert inspect.signature(BatchTranslator.__init__).parameters["local_registers"].default is False

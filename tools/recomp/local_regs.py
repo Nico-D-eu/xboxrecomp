@@ -470,13 +470,52 @@ def localize_file(text):
 # The sound chip's registers at addresses known here. Through MEM32 each access
 # faults, and the fault handler decodes the host instruction: thousands of
 # times the cost of the call these macros make.
-MMIO_READ = re.compile(r"\bMEM32\((0xFE8[0-7][0-9A-F]{4})u?\)(?!\s*[-+*/&|^<>]*=(?!=))")
-MMIO_WRITE = re.compile(r"^(\s*)MEM32\((0xFE8[0-7][0-9A-F]{4})u?\) = (\w+);", re.M)
+#
+# The lifter writes an address in hex or as the negative number it is in 32
+# bits, 0xFE820010 or -25034736.
+MMIO_FIRST, MMIO_LAST = 0xFE800000, 0xFE87FFFF
+MMIO_CONST = re.compile(r"\bMEM32\((0x[0-9A-Fa-f]{8}|-\d{8})u?\)")
+MMIO_VALUE = re.compile(r"(?<![\w.])(?:0x[Ff][Ee]8[0-7][0-9A-Fa-f]{4}u?\b|-2[45]\d{6}\b)")
+WRITE = re.compile(r"\s*=(?!=)\s*([^;\n]+);")
+THROUGH = re.compile(r"^(\s*)MEM32\((e[a-ds][xi])\) = (\w+);", re.M)
+
+
+def _sound_chip(number):
+    value = int(number, 0) & 0xFFFFFFFF
+    return value if MMIO_FIRST <= value <= MMIO_LAST else None
 
 
 def direct_mmio(text):
-    text = MMIO_WRITE.sub(r"\1RECOMP_MMIO_WRITE32(\2u, \3);", text)
-    return MMIO_READ.sub(r"RECOMP_MMIO_READ32(\1u)", text)
+    made, at = [], 0
+    for m in MMIO_CONST.finditer(text):
+        va = _sound_chip(m.group(1))
+        if va is None or m.start() < at:
+            continue
+        made.append(text[at:m.start()])
+        at = m.end()
+        write = WRITE.match(text, at)
+        if write:
+            # Its right-hand side may read another of them.
+            made.append("RECOMP_MMIO_WRITE32(0x%08Xu, %s);" % (va, direct_mmio(write.group(1))))
+            at = write.end()
+        elif re.match(r"\s*(?:[-+*/%&|^]|<<|>>)=", text[at:at + 8]):
+            made.append(m.group(0))                 # both at once: still trapped
+        else:
+            made.append("RECOMP_MMIO_READ32(0x%08Xu)" % va)
+    made.append(text[at:])
+    text = "".join(made)
+
+    # Loops over a list of its registers: in a function that names one of
+    # them, a plain store through a register asks where it goes.
+    made, at = [], 0
+    for m in FUNC.finditer(text):
+        end = text.index("\n}\n", m.end())
+        body = text[m.end():end]
+        if any(_sound_chip(v.rstrip("u")) for v in MMIO_VALUE.findall(COMMENT.sub("", body))):
+            made += [text[at:m.end()], THROUGH.sub(r"\1RECOMP_MMIO_WRITE32(\2, \3);", body)]
+            at = end
+    made.append(text[at:])
+    return "".join(made)
 
 
 def transform(text):
