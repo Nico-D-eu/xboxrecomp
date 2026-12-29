@@ -392,6 +392,7 @@ int xbox_HostWindowMain(int (*guest_main)(void))
         scale = 2;
 
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+    SDL_SetHint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, "0");   /* see xinput_device.c */
     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
         fprintf(stderr, "  [FBWIN] SDL video unavailable (%s); running headless\n",
                 SDL_GetError());

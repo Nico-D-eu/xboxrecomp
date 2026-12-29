@@ -632,6 +632,11 @@ void xbox_InputInit(void)
     /* Keep the default SIGINT/SIGTERM: SDL would turn them into an SDL_QUIT
      * that nothing reads without a window, and Ctrl-C would stop working. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    /* Android TV: SDL makes a game controller of every remote (a Shield has
+     * four: the infrared receiver, its own and two virtual ones). They took
+     * the four ports, and a real pad's buttons, unopened, came as keys: A as
+     * Enter, which is Start. Off, a remote is a keyboard. */
+    SDL_SetHint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, "0");
     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
         SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
     SDL_LockJoysticks();
