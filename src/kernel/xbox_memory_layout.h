@@ -249,6 +249,14 @@ int xbox_Nv2aMirrorFence(uint32_t device_ptr_va,
  * resolve into the contiguous window). For the pushbuffer executor. */
 uint32_t xbox_Nv2aFenceWordVa(void);
 
+/* RECOMP_FENCE_EXACT=1: the fence word, PGRAPH 0x400B10 and DMA_GET say what
+ * the walk has executed, not what the title has submitted. D3D then queues
+ * software methods (NO_OPERATION with a value) for the GPU to answer, so it
+ * needs nv2a_pb_set_software_method (nv2a_backend.h). */
+int xbox_Nv2aFenceExact(void);
+/* The walk ran a semaphore release: show it to the title at once. */
+void xbox_Nv2aFenceRelease(uint32_t value);
+
 void xbox_MemoryLayoutShutdown(void);
 
 /**
@@ -268,6 +276,17 @@ void *xbox_GetMemoryBase(void);
  * Returns 0 if memory is mapped at original Xbox addresses (ideal case).
  */
 ptrdiff_t xbox_GetMemoryOffset(void);
+
+/* Device registers without the trap. Translated code calls these two for a
+ * register at a fixed address (RECOMP_MMIO_READ32/WRITE32 in recomp_types.h).
+ * An address in [base, end) goes to the functions the title set, as a trapped
+ * access would; any other, or all while none are set, is a plain access that
+ * traps as before. Set them before guest code runs. */
+void     xbox_SetDirectMmio(uint32_t base, uint32_t end,
+                            uint32_t (*read32)(uint32_t va),
+                            void (*write32)(uint32_t va, uint32_t value));
+uint32_t xbox_MmioRead32(uint32_t va);
+void     xbox_MmioWrite32(uint32_t va, uint32_t value);
 /* Bytes of guest address space mapped, for bounds-checking a guest pointer
  * that came out of guest memory rather than from this side. */
 size_t xbox_GetMappedSize(void);

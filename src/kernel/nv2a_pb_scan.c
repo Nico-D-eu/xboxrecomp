@@ -45,6 +45,20 @@
 
 extern ptrdiff_t xbox_GetMemoryOffset(void);
 
+/* The title fills the ring, then moves PUT, and reuses what lies behind GET.
+ * So the walk must read PUT before the words, and the words before it
+ * publishes GET. x86 keeps both orders by itself; ARM does not. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#if defined(_M_ARM64)
+#define PB_ORDER() __dmb(_ARM64_BARRIER_ISH)
+#else
+#define PB_ORDER() _ReadWriteBarrier()
+#endif
+#else
+#define PB_ORDER() __atomic_thread_fence(__ATOMIC_ACQ_REL)
+#endif
+
 #define PB_MAX_METHODS 4096
 
 static struct { uint32_t method, subch, count; } s_seen[PB_MAX_METHODS];
@@ -61,6 +75,8 @@ static uint32_t s_tot_calls;
  * the executor writes to guest memory. */
 extern void nv2a_pb_exec_method(uint32_t subch, uint32_t method, uint32_t param);
 extern int nv2a_pb_exec_constant_word(uint32_t method, uint32_t param);
+extern int nv2a_pb_exec_run(uint32_t subch, uint32_t method, int noninc,
+                            const uint32_t *param, uint32_t count);
 extern void nv2a_pb_exec_report(void);
 extern void nv2a_pb_exec_walk_begin(void);   /* the flip hold's vblank sample */
 
@@ -81,6 +97,7 @@ static int s_scan_enabled = -1;
 /* Clears the NV2A request bits (xbox_memory_layout.c); called every 256
  * words while the DMA walk executes, so kickoffs are answered mid-walk. */
 extern void xbox_Nv2aAckBusyBits(void);
+extern int xbox_Nv2aFenceExact(void);
 static uint32_t s_ack_tick;
 
 /* Either switch, read once. The answer "not set" has to be cached as well as
@@ -123,6 +140,7 @@ static void pb_scan_get(int ack_flush)
 {
     if (!s_get_reg || !s_cur_in_ring || !s_cur_va)
         return;
+    PB_ORDER();
     *s_get_reg = s_cur_va & 0x0FFFFFFFu;
     if (ack_flush && s_flush_reg)
         *s_flush_reg &= ~0x00010000u;
@@ -290,6 +308,7 @@ void nv2a_pb_run(uint32_t put_va)
 {
     LARGE_INTEGER a, b;
     QueryPerformanceCounter(&a);
+    PB_ORDER();
     pb_run_body(put_va);
     QueryPerformanceCounter(&b);
     g_nv2a_scan_ticks += b.QuadPart - a.QuadPart;
@@ -341,6 +360,7 @@ static void pb_run_body(uint32_t end_va)
     uint32_t start_va, va;
     uint32_t words = 0, jumps = 0, unknown = 0;
     int outside = 0, in_call = 0, need_wrap, stop = 0;
+    int exact = s_exec_enabled && xbox_Nv2aFenceExact();
     uint32_t call_ret = 0, followed = 0, left_ring = 0;
 
     if (!pb_walk_enabled())
@@ -419,7 +439,9 @@ static void pb_run_body(uint32_t end_va)
         s_cur_in_ring = ring;
         if (ring) {
             s_cur_va = va;                    /* everything before is consumed */
-            if ((words & 1023u) == 0)
+            /* Exact fences: D3D reads GET to decide whether a command can
+             * still be changed, so it has to be right for each one. */
+            if (exact || (words & 1023u) == 0)
                 pb_scan_get(0);
         }
         w = *(const uint32_t *)(mem + va);
@@ -573,8 +595,16 @@ static void pb_run_body(uint32_t end_va)
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
 
-            uint32_t i;
-            for (i = 0; i < count && va < limit; i++) {
+            uint32_t i = 0;
+            /* All of it is here, and nobody counts: long runs in one go. */
+            if (s_exec_enabled && !s_scan_enabled && va + count * 4 <= limit
+                    && nv2a_pb_exec_run(subch, method, noninc,
+                                        (const uint32_t *)(mem + va), count)) {
+                i = count;
+                va += count * 4;
+                words += count;
+            }
+            for (; i < count && va < limit; i++) {
                 uint32_t m = noninc ? method : method + i * 4;
                 /* The survey's table is a linear search per method word --
                  * half the executor thread's time once the GPU backend made

@@ -983,3 +983,79 @@ size_t nv2a_glsl_ps(const Nv2aHlslPsKey *k, char *buf, size_t size)
 {
     return gen_ps(k, buf, size, 1);
 }
+
+void nv2a_hlsl_ps_lean_key(const Nv2aHlslPsParams *p, Nv2aHlslPsLean *lean)
+{
+    int i;
+
+    memset(lean, 0, sizeof *lean);
+    /* ALWAYS, and GEQUAL to 0, let everything through. */
+    if (p->atest[0] && p->atest[1] >= 0x200u && p->atest[1] <= 0x206u
+            && !(p->atest[1] == 0x206u && (p->atest[2] & 0xFFu) == 0))
+        lean->afunc = p->atest[1];
+    for (i = 0; i < 4; i++) {
+        lean->kind[i] = (uint8_t)p->tsc[i][3];
+        lean->opaque[i] = p->tsc[i][2] > 0.0f;
+        if (lean->kind[i] == 3)
+            lean->zfunc[i] = (uint8_t)p->tdz[i][1];
+    }
+}
+
+/* The general shader's source with the constants a lean key fixes written in
+ * their place. Each value is no longer than the name it replaces, so this
+ * works in place. */
+static size_t lean_rewrite(char *buf, size_t n, const Nv2aHlslPsLean *k)
+{
+    char *r = buf, *w = buf, *end = buf + n;
+
+    while (r < end) {
+        char v[16];
+        size_t len = 0;
+
+        v[0] = 0;
+        if (*r == 'a' && !strncmp(r, "atest.", 6)) {
+            len = 7;
+            if (r[6] == 'x')
+                snprintf(v, sizeof v, "%uu", k->afunc ? 1u : 0u);
+            else if (r[6] == 'y')
+                snprintf(v, sizeof v, "%uu", k->afunc);
+            else if (r[6] == 'w')
+                snprintf(v, sizeof v, "0u");
+        } else if (*r == 't' && !strncmp(r, "tsc[", 4) && r[4] >= '0' && r[4] <= '3'
+                && r[5] == ']' && r[6] == '.') {
+            len = 8;
+            if (r[7] == 'w')
+                snprintf(v, sizeof v, "%u.0", k->kind[r[4] - '0']);
+            else if (r[7] == 'z')
+                snprintf(v, sizeof v, "%u.0", k->opaque[r[4] - '0']);
+        } else if (*r == 't' && !strncmp(r, "tdz[", 4) && r[4] >= '0' && r[4] <= '3'
+                && r[5] == ']' && r[6] == '.' && r[7] == 'y') {
+            len = 8;
+            snprintf(v, sizeof v, "%u.0", k->zfunc[r[4] - '0']);
+        }
+        if (v[0]) {
+            size_t m = strlen(v);
+            memcpy(w, v, m);
+            w += m;
+            r += len;
+        } else {
+            *w++ = *r++;
+        }
+    }
+    *w = 0;
+    return (size_t)(w - buf);
+}
+
+size_t nv2a_hlsl_ps_lean(const Nv2aHlslPsKey *key, const Nv2aHlslPsLean *lean,
+                         char *buf, size_t size)
+{
+    size_t n = gen_ps(key, buf, size, 0);
+    return n ? lean_rewrite(buf, n, lean) : 0;
+}
+
+size_t nv2a_glsl_ps_lean(const Nv2aHlslPsKey *key, const Nv2aHlslPsLean *lean,
+                         char *buf, size_t size)
+{
+    size_t n = gen_ps(key, buf, size, 1);
+    return n ? lean_rewrite(buf, n, lean) : 0;
+}

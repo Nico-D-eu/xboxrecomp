@@ -12,6 +12,7 @@
 
 #include "xinput_xbox.h"
 #include "keyboard.h"
+#include "touch_input.h"
 #include "input_map.h"
 #include "mkb_input.h"
 #include <stdio.h>
@@ -631,11 +632,28 @@ void xbox_InputInit(void)
     /* Keep the default SIGINT/SIGTERM: SDL would turn them into an SDL_QUIT
      * that nothing reads without a window, and Ctrl-C would stop working. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+    /* Android TV: SDL makes a game controller of every remote (a Shield has
+     * four: the infrared receiver, its own and two virtual ones). They took
+     * the four ports, and a real pad's buttons, unopened, came as keys: A as
+     * Enter, which is Start. Off, a remote is a keyboard. */
+    SDL_SetHint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, "0");
     if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER))
         SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
     SDL_LockJoysticks();
     refresh_controllers_locked();
     SDL_UnlockJoysticks();
+}
+
+/* A button down or a stick well off its centre: the pad is being played, so
+ * the on-screen controls get out of the way. */
+static int pad_in_use(const XBOX_GAMEPAD *g)
+{
+    int i, v = g->wButtons != 0;
+
+    for (i = 0; i < 8; i++)
+        v |= g->bAnalogButtons[i] > 100;
+    return v || abs(g->sThumbLX) > 16000 || abs(g->sThumbLY) > 16000
+             || abs(g->sThumbRX) > 16000 || abs(g->sThumbRY) > 16000;
 }
 
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
@@ -648,8 +666,19 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
     SDL_GameController *c = controller_for_port_locked(dwPort);
     if (!c) {
         SDL_UnlockJoysticks();
-        if (dwPort == 0 && xbox_InputKeyboardPoll(pState))
-            return ERROR_SUCCESS;
+        if (dwPort == 0) {
+            /* The keyboard, the on-screen controls, or both. */
+            int held = xbox_InputKeyboardPoll(pState);
+            if (!held && xbox_TouchActive()) {
+                memset(pState, 0, sizeof *pState);
+                pState->dwPacketNumber = ++g_packet[0];
+                held = 1;
+            }
+            if (held) {
+                xbox_TouchMerge(&pState->Gamepad);
+                return ERROR_SUCCESS;
+            }
+        }
         return ERROR_DEVICE_NOT_CONNECTED;
     }
 
@@ -696,8 +725,12 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
     SDL_UnlockJoysticks();
 
-    if (dwPort == 0)
+    if (dwPort == 0) {
+        if (pad_in_use(&pState->Gamepad))
+            xbox_TouchPadUsed();
         keyboard_merge(pState);
+        xbox_TouchMerge(&pState->Gamepad);
+    }
     return ERROR_SUCCESS;
 }
 

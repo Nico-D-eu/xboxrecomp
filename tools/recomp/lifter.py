@@ -2491,17 +2491,24 @@ class Lifter:
         src = _fmt_operand_read(ops[0])
         if m == "mul":
             return self._lift_product(ops, signed=False)
+        # The divisor is read once: it can be eax or edx, or an address made
+        # from them. The remainder comes from the quotient. A `%` beside the
+        # `/` costs a second division, and MSVC 19.52 at /O1 and /O2 gives the
+        # quotient for it when the two share operands it keeps in registers
+        # (Amped 2's 0x00261871, the CRT's multi-word shift).
         elif m == "div":
             return [
                 f"{{ uint64_t _dividend = ((uint64_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)(_dividend / (uint32_t){src});",
-                f"  edx = (uint32_t)(_dividend % (uint32_t){src}); }}"
+                f"  uint32_t _divisor = (uint32_t)({src});",
+                f"  eax = (uint32_t)RECOMP_UDIV(_dividend, _divisor);",
+                f"  edx = (uint32_t)_dividend - eax * _divisor; }}"
             ]
         elif m == "idiv":
             return [
                 f"{{ int64_t _dividend = ((int64_t)(int32_t)edx << 32) | eax;",
-                f"  eax = (uint32_t)((int32_t)(_dividend / (int32_t){src}));",
-                f"  edx = (uint32_t)((int32_t)(_dividend % (int32_t){src})); }}"
+                f"  int32_t _divisor = (int32_t)({src});",
+                f"  eax = (uint32_t)RECOMP_IDIV(_dividend, _divisor);",
+                f"  edx = (uint32_t)_dividend - eax * (uint32_t)_divisor; }}"
             ]
         return [f"/* {m}: unhandled */"]
 

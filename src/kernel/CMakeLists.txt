@@ -84,5 +84,9 @@ endif()
 # to the APU and the USB OHCI models. Link-only: both already call back into
 # the kernel, and CMake repeats static libraries in such a cycle.
 target_link_libraries(xbox_kernel PRIVATE xbox_apu xbox_usb)
+if(NOT WIN32)
+    # The GL back end draws the on-screen controls (touch_input.c).
+    target_link_libraries(xbox_kernel PRIVATE xbox_input)
+endif()
 
 target_compile_definitions(xbox_kernel PRIVATE $<$<CONFIG:Debug>:_DEBUG>)

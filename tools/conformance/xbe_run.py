@@ -235,8 +235,9 @@ def find_candidates(data, sections, limit, cs):
     return ([row(va) for va in entries], [row(va) for va in needed], closure)
 
 
-def lift(data, sections, candidates):
+def lift(data, sections, candidates, local_registers=False):
     """Lift each candidate through the real FunctionTranslator."""
+    from tools.recomp import local_regs
     from tools.recomp import config
     from tools.recomp.translator import FunctionTranslator
     from .corpus_run import _CONFIG_GLOBALS
@@ -269,6 +270,8 @@ def lift(data, sections, candidates):
             if re.search(r"\bsub_[0-9A-Fa-f]{8}\s*\(", body):
                 rejected.append((va, ["calls a function outside the set"]))
                 continue
+            if local_registers:
+                body = local_regs.localize_file(body)[0]
             out.append((va, size, body))
     finally:
         for k, v in saved.items():
@@ -293,6 +296,8 @@ RECOMP_TLS uint32_t g_seh_ebp, g_ebp;
 RECOMP_TLS double g_fp_stack[8]; RECOMP_TLS int g_fp_top;
 RECOMP_TLS uint16_t g_fp_control_word = 0x027F; RECOMP_TLS uint32_t g_mxcsr = 0x1F80; RECOMP_TLS int g_fp_cmp; RECOMP_TLS uint16_t g_fp_cc = 0x4000;
 RECOMP_TLS RecompXmm g_xmm0,g_xmm1,g_xmm2,g_xmm3,g_xmm4,g_xmm5,g_xmm6,g_xmm7;
+RECOMP_TLS RecompMmx g_mm0,g_mm1,g_mm2,g_mm3,g_mm4,g_mm5,g_mm6,g_mm7;
+uint64_t xbox_ReadTimeStampCounter(void) { return 0; }
 volatile uint32_t g_icall_trace[16]; volatile uint32_t g_icall_trace_idx;
 volatile uint64_t g_icall_count;
 ptrdiff_t g_xbox_mem_offset;
@@ -514,7 +519,7 @@ FP_ARGS = [0.0, 1.0, -1.0, 3.5, -2.25, 1e10, 0.5,
            2.0, -0.5, 100.0, 0.25]
 
 
-def harness_source(xbe_path, sections, lifted, entries):
+def harness_source(xbe_path, sections, lifted, entries, local_registers=False):
     # VirtualAlloc places a reservation on a 64 KB boundary, and .text starts
     # at 0x11000 -- round out to the granularity or the request is refused.
     lo = min(s.va for s in sections) & ~0xFFFF
@@ -527,7 +532,13 @@ def harness_source(xbe_path, sections, lifted, entries):
                    f"0x{s.raw_size:08X}u }},   /* {s.name} */")
     out.append("};")
     out.append(f'#define XBE_PATH {_c_string(xbe_path)}')
-    out.append(_HARNESS)
+    harness = _HARNESS
+    if local_registers:
+        # The bodies declare locals of the registers' names, so the names must
+        # not be macros; MEM32 and the rest go through each body's _mem.
+        harness = re.sub(r"#define (e[a-d]x|e[sd]i|esp) g_\1\n", "", harness)
+        harness = harness.replace("#define RECOMP_GENERATED_CODE", "#define RECOMP_LOCAL_REGS\n#define RECOMP_GENERATED_CODE", 1)
+    out.append(harness)
     # Forward declarations before any body, stubs included: an undeclared call
     # is assumed to return int and then clashes with its own definition.
     defined = {va for va, _, _ in lifted}

@@ -27,8 +27,12 @@
 #include "nv2a_hlsl.h"
 #include "overlay_source.h"       /* g_xbox_overlay_source */
 #include "../d3d/d3d8_swizzle.h"
+#include "../input/touch_input.h"   /* the on-screen controls */
 
 #include <SDL.h>
+#if defined(__ANDROID__)
+#include <SDL_syswm.h>              /* the window's EGL surface */
+#endif
 #include <epoxy/gl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -56,6 +60,7 @@ typedef struct {
     GLuint   obj;            /* texture (colour) or renderbuffer (depth) */
     uint32_t used;           /* LRU tick */
     uint32_t drawn;          /* last frame drawn or cleared into */
+    int      bars_due;       /* shown since it was last drawn into (clear_wide_bars) */
 } GlSurface;
 
 static int        s_state;   /* 0 not tried, 1 up, -1 off or failed */
@@ -129,17 +134,28 @@ static uint32_t color_bpp(uint32_t format)
  * it -- and only the GL textures are larger. Nothing here writes rendered
  * pixels back into guest memory, so the title cannot tell. 1 (default) to 8.
  * The frame goes to the window through the CPU, so each step up costs
- * read-back bandwidth: 2 is 14.7 MB a frame at 1280x720. */
-static int gpu_scale(void)
+ * read-back bandwidth: 2 is 14.7 MB a frame at 1280x720.
+ *
+ * Fractional scales work too (2026-12-05), as in nv2a_d3d11.c: 1.5 is
+ * 1920x1080 for a 1280x720 title. Sizes and rectangles go through gpu_px,
+ * which rounds, so surfaces, viewports and scissors agree to the pixel. */
+static float gpu_scale(void)
 {
-    static int sc = 0;
-    if (!sc) {
+    static float sc = 0.0f;
+    if (sc == 0.0f) {
         const char *e = getenv("RECOMP_GPU_SCALE");
-        sc = e ? atoi(e) : 1;
-        if (sc < 1) sc = 1;
-        if (sc > 8) sc = 8;
+        float v = e && *e ? (float)atof(e) : 1.0f;
+        if (!(v >= 1.0f)) v = 1.0f;         /* also catches NaN */
+        if (v > 8.0f) v = 8.0f;
+        sc = v;
     }
     return sc;
+}
+
+/* A guest size or coordinate in scaled pixels. */
+static uint32_t gpu_px(uint32_t v)
+{
+    return (uint32_t)((double)v * gpu_scale() + 0.5);
 }
 
 static int draw_init(void);
@@ -154,6 +170,7 @@ static int draw_init(void);
  *   test reports 0 or VIS_ES_ANY;
  * - no depth clamp (an extension on ES);
  * - glDrawBuffers and glClearDepthf in place of their desktop forms. */
+static int s_no_vis;        /* the driver can't do visibility tests, see do_zpass */
 static int s_es;
 #define VIS_ES_ANY 0x10000u
 #define GL_RGBA8_FMT  (s_es ? GL_RGBA : GL_BGRA)
@@ -216,6 +233,107 @@ void xbox_GlWindowAttributes(void)
 #endif
 }
 
+#if defined(__ANDROID__)
+/* ── Android's window surface ──
+ *
+ * The system takes the window's EGL surface away and gives a new one when
+ * the app is hidden, the device sleeps, or a dream (a TV's screen saver)
+ * ends, at any moment, also while the back end starts. SDL moves a context
+ * to the new surface only on the thread that pumps its events, and this back
+ * end draws on another. SDL_GL_MakeCurrent is no help either: with the
+ * surface missing, or no window named, it leaves the thread without a
+ * context and returns success. Every GL call then does nothing: a black
+ * screen, or shaders that "fail to compile" with garbage for a message.
+ *
+ * So the context is bound here with EGL itself, and to no surface: that
+ * draws into framebuffer objects, which is all but the present, and
+ * compiles. The window's surface is taken for a present only, whichever the
+ * window has by then. Holding on to it between presents is not enough: a
+ * title that loads without a flip while the surface goes away uploads its
+ * textures with a dead one current, and on a Shield TV they stay empty. */
+static EGLDisplay s_egl;
+
+/* ctx current on the calling thread without a surface, or with a pixel of
+ * its own where EGL wants one. */
+static int egl_bind(EGLContext ctx)
+{
+    static __thread EGLSurface t_pbuf = EGL_NO_SURFACE;
+    static __thread int t_none = -1;
+
+    if (t_none < 0) {
+        const char *ext = eglQueryString(s_egl, EGL_EXTENSIONS);
+        t_none = ext && strstr(ext, "EGL_KHR_surfaceless_context");
+    }
+    if (t_none && eglMakeCurrent(s_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+        return 1;
+    if (t_pbuf == EGL_NO_SURFACE) {
+        static const EGLint k_size[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        EGLint want[] = { EGL_CONFIG_ID, 0, EGL_NONE }, n = 0;
+        EGLConfig cfg;
+        if (eglQueryContext(s_egl, ctx, EGL_CONFIG_ID, &want[1])
+            && eglChooseConfig(s_egl, want, &cfg, 1, &n) && n == 1)
+            t_pbuf = eglCreatePbufferSurface(s_egl, cfg, k_size);
+    }
+    return t_pbuf != EGL_NO_SURFACE && eglMakeCurrent(s_egl, t_pbuf, t_pbuf, ctx);
+}
+
+/* The window's surface, bound for a present. 0: it has none (hidden, or
+ * between two), and the frame is not shown. */
+static int window_begin(void)
+{
+    static EGLSurface last = EGL_NO_SURFACE;
+    static const GLenum k_back = GL_BACK;
+    static int gone, said;
+    EGLSurface surf = EGL_NO_SURFACE;
+    SDL_SysWMinfo wm;
+
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(s_win, &wm))
+        surf = wm.info.android.surface;
+    if (surf == EGL_NO_SURFACE || !eglMakeCurrent(s_egl, surf, surf, (EGLContext)s_ctx)) {
+        if (!gone && said++ < 20)
+            fprintf(stderr, "  [GL] the window has no surface: frames are not shown\n");
+        gone = 1;
+        return 0;
+    }
+    /* Framebuffer 0 draws to nothing while there is no surface, and NVIDIA's
+     * driver leaves it so when one comes: said again at every present, or
+     * the screen stays black. */
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDrawBuffers(1, &k_back);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fbo);
+    if (surf != last || gone) {
+        eglSwapInterval(s_egl, 1);
+        if (said++ < 20)
+            fprintf(stderr, "  [GL] showing frames on the window's surface\n");
+        last = surf;
+        gone = 0;
+    }
+    return 1;
+}
+
+/* The frame shown (unless the surface went meanwhile), the surface let go. */
+static void window_end(void)
+{
+    eglSwapBuffers(s_egl, eglGetCurrentSurface(EGL_DRAW));
+    egl_bind((EGLContext)s_ctx);
+}
+#endif
+
+/* The back end's context, current on this thread. */
+static int make_current(void)
+{
+    if (SDL_GL_MakeCurrent(s_win, s_ctx) != 0)
+        return 0;
+#if defined(__ANDROID__)
+    if (!egl_bind((EGLContext)s_ctx)) {
+        SDL_SetError("no EGL context (0x%x)", (unsigned)eglGetError());
+        return 0;
+    }
+#endif
+    return 1;
+}
+
 static int init(void)
 {
 
@@ -235,7 +353,10 @@ static int init(void)
         s_own_win = 1;
     }
     s_ctx = s_win ? SDL_GL_CreateContext(s_win) : NULL;
-    if (!s_ctx || SDL_GL_MakeCurrent(s_win, s_ctx) != 0) {
+#if defined(__ANDROID__)
+    s_egl = eglGetDisplay(EGL_DEFAULT_DISPLAY);     /* SDL's, set up by it */
+#endif
+    if (!s_ctx || !make_current()) {
         fprintf(stderr, "  [GL] no OpenGL %s context (%s); software rasteriser\n",
                 s_es ? "ES 3.2" : "3.3 core", SDL_GetError());
         if (s_win && s_own_win)
@@ -253,6 +374,12 @@ static int init(void)
     draw_init();
     fprintf(stderr, "  [GL] back end up: %s, OpenGL %s\n",
             (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION));
+    {
+        const char *r = (const char *)glGetString(GL_RENDERER);
+        s_no_vis = r && strncmp(r, "D3D12", 5) == 0 && !getenv("RECOMP_GL_VIS");
+        if (s_no_vis)
+            fprintf(stderr, "  [GL] Mesa's D3D12 driver: no visibility tests\n");
+    }
     return 1;
 }
 
@@ -299,8 +426,8 @@ static GlSurface *surface(GlSurface *tab, uint32_t va, uint32_t w, uint32_t h, i
     if (color) {
         glGenTextures(1, &e->obj);
         glBindTexture(GL_TEXTURE_2D, e->obj);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)(w * gpu_scale()),
-                     (GLsizei)(h * gpu_scale()), 0, GL_RGBA8_FMT, GL_RGBA8_TYPE, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)gpu_px(w),
+                     (GLsizei)gpu_px(h), 0, GL_RGBA8_FMT, GL_RGBA8_TYPE, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         /* One level: complete under any sampler, mipmapped ones too. */
@@ -310,8 +437,8 @@ static GlSurface *surface(GlSurface *tab, uint32_t va, uint32_t w, uint32_t h, i
          * as shadow maps (the shader compares, stage tz<n>). */
         glGenTextures(1, &e->obj);
         glBindTexture(GL_TEXTURE_2D, e->obj);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, (GLsizei)(w * gpu_scale()),
-                     (GLsizei)(h * gpu_scale()), 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, (GLsizei)gpu_px(w),
+                     (GLsizei)gpu_px(h), 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -332,6 +459,8 @@ static GlSurface *surface_find(GlSurface *tab, uint32_t va)
     return NULL;
 }
 
+static void clear_wide_bars(GlSurface *e);
+
 /* Attach what a draw or clear writes; the size it has, in *w, *h. */
 static int bind_targets(const Nv2aHwDraw *d, int want_color, int want_depth,
                         uint32_t *w, uint32_t *h)
@@ -344,6 +473,8 @@ static int bind_targets(const Nv2aHwDraw *d, int want_color, int want_depth,
     if (want_color) {
         surface_dims(d, d->pitch, color_bpp(d->format), w, h);
         rt = surface(s_color, d->color_va, *w, *h, 1);
+        if (rt && rt->bars_due)
+            clear_wide_bars(rt);
     } else if (want_depth) {
         GlSurface *c = d->color_va ? surface_find(s_color, d->color_va) : NULL;
         if (c) {
@@ -377,7 +508,7 @@ static int bind_targets(const Nv2aHwDraw *d, int want_color, int want_depth,
     if (!s_att_complete)
         return 0;
     if (s_vp_w != *w || s_vp_h != *h) {
-        glViewport(0, 0, (GLsizei)(*w * gpu_scale()), (GLsizei)(*h * gpu_scale()));
+        glViewport(0, 0, (GLsizei)gpu_px(*w), (GLsizei)gpu_px(*h));
         s_vp_w = *w;
         s_vp_h = *h;
     }
@@ -395,8 +526,9 @@ static void do_clear(const Nv2aHwDraw *d, uint32_t flags, uint32_t color, uint32
     if (!bind_targets(d, (flags & 0xF0u) != 0, (flags & 0x03u) != 0, &w, &h))
         return;
     glEnable(GL_SCISSOR_TEST);
-    glScissor((GLint)(d->clip_x * gpu_scale()), (GLint)(d->clip_y * gpu_scale()),
-              (GLsizei)(d->clip_w * gpu_scale()), (GLsizei)(d->clip_h * gpu_scale()));
+    glScissor((GLint)gpu_px(d->clip_x), (GLint)gpu_px(d->clip_y),
+              (GLsizei)(gpu_px(d->clip_x + d->clip_w) - gpu_px(d->clip_x)),
+              (GLsizei)(gpu_px(d->clip_y + d->clip_h) - gpu_px(d->clip_y)));
     /* A clear writes whatever the flags name, whatever the masks. */
     if ((flags & 0xF0u) && d->color_va) {
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -476,6 +608,31 @@ static uint64_t hash64(const void *data, size_t n, uint64_t h)
     return h;
 }
 
+/* hash64 for memory by the megabyte: four lanes, so that a step need not wait
+ * for the one before it. For "has this changed" only; the values differ from
+ * hash64's, which name files in the shader cache. */
+static uint64_t hash_mem(const void *data, size_t n, uint64_t h)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t a = h, b = h + 1, c = h + 2, d = h + 3;
+    size_t i = 0;
+
+    for (; i + 32 <= n; i += 32) {
+        uint64_t v[4];
+        memcpy(v, p + i, 32);
+        a = (a ^ v[0]) * 0x9E3779B97F4A7C15ull; a ^= a >> 29;
+        b = (b ^ v[1]) * 0x9E3779B97F4A7C15ull; b ^= b >> 29;
+        c = (c ^ v[2]) * 0x9E3779B97F4A7C15ull; c ^= c >> 29;
+        d = (d ^ v[3]) * 0x9E3779B97F4A7C15ull; d ^= d >> 29;
+    }
+    {
+        uint64_t lanes[4];
+        lanes[0] = a; lanes[1] = b; lanes[2] = c; lanes[3] = d;
+        h = hash64(lanes, sizeof lanes, h);
+    }
+    return hash64(p + i, n - i, h);
+}
+
 /* 64 spans of 64 bytes: has a large texture been rewritten? */
 static uint64_t hash_sparse(const uint8_t *p, size_t n)
 {
@@ -483,10 +640,10 @@ static uint64_t hash_sparse(const uint8_t *p, size_t n)
     size_t k, step;
 
     if (n <= 4096)
-        return hash64(p, n, h);
+        return hash_mem(p, n, h);
     step = (n - 64) / 63;
     for (k = 0; k < 64; k++)
-        h = hash64(p + k * step, 64, h);
+        h = hash_mem(p + k * step, 64, h);
     return h;
 }
 
@@ -743,12 +900,51 @@ static uint64_t vp_hash(const Nv2aVpState *vp)
     return h;
 }
 
-static GLuint program_for(const Nv2aHwDraw *d)
+/* Two shaders linked, with their uniform blocks and samplers in place. The
+ * program is left current. 0: it did not link. */
+static GLuint link_program(GLuint vs, GLuint ps)
 {
     static const char *const k_samplers[16] = {
         "tx0", "tx1", "tx2", "tx3", "cx0", "cx1", "cx2", "cx3",
         "tv0", "tv1", "tv2", "tv3", "tz0", "tz1", "tz2", "tz3"
     };
+    static const char *const k_blocks[3] = { "VSC", "VSD", "PSC" };
+    GLuint prog = glCreateProgram();
+    GLint ok = 0;
+    int k;
+
+    glAttachShader(prog, vs);
+    glAttachShader(prog, ps);
+    glLinkProgram(prog);
+    glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[1024];
+        glGetProgramInfoLog(prog, sizeof log, NULL, log);
+        if (s_compile_fail++ < 4)
+            fprintf(stderr, "  [GL] program failed to link: %s\n", log);
+        glDeleteProgram(prog);
+        return 0;
+    }
+    for (k = 0; k < 3; k++) {
+        GLuint b = glGetUniformBlockIndex(prog, k_blocks[k]);
+        if (b != GL_INVALID_INDEX)      /* a lean shader may read no constant */
+            glUniformBlockBinding(prog, b, (GLuint)k);
+    }
+    glUseProgram(prog);
+    for (k = 0; k < 16; k++) {
+        GLint loc = glGetUniformLocation(prog, k_samplers[k]);
+        if (loc >= 0)
+            glUniform1i(loc, k);
+    }
+    return prog;
+}
+
+/* The keys of the program program_for returned last, for lean_for. */
+static uint64_t s_cur_vk, s_cur_pk;
+static Nv2aHlslPsKey s_cur_psk;
+
+static GLuint program_for(const Nv2aHwDraw *d)
+{
     Nv2aHlslPsKey pk;
     uint64_t vk, pkh;
     GLuint vs, ps;
@@ -757,11 +953,12 @@ static GLuint program_for(const Nv2aHwDraw *d)
     vk = d->use_vp ? vp_hash(d->vp) : 1u;
     nv2a_hlsl_ps_key(d->comb, &pk);
     pkh = hash64(&pk, sizeof pk, 3);
+    s_cur_vk = vk;
+    s_cur_pk = pkh;
+    s_cur_psk = pk;
     at = (uint32_t)((vk ^ (pkh * 31u)) % PROG_SLOTS);
     for (i = 0; i < PROG_SLOTS; i++) {
         GlProgram *e = &s_prog[(at + i) % PROG_SLOTS];
-        GLint ok = 0;
-        int k;
 
         if (e->prog && e->vs == vk && e->ps == pkh)
             return e->prog;
@@ -771,34 +968,184 @@ static GLuint program_for(const Nv2aHwDraw *d)
         ps = shader_for(s_ps_cache, pkh, GL_FRAGMENT_SHADER, &pk);
         if (!vs || !ps)
             return 0;
-        e->prog = glCreateProgram();
-        glAttachShader(e->prog, vs);
-        glAttachShader(e->prog, ps);
-        glLinkProgram(e->prog);
-        glGetProgramiv(e->prog, GL_LINK_STATUS, &ok);
-        if (!ok) {
-            char log[1024];
-            glGetProgramInfoLog(e->prog, sizeof log, NULL, log);
-            if (s_compile_fail++ < 4)
-                fprintf(stderr, "  [GL] program failed to link: %s\n", log);
-            glDeleteProgram(e->prog);
-            e->prog = 0;
+        e->prog = link_program(vs, ps);
+        if (!e->prog)
             return 0;
-        }
-        glUniformBlockBinding(e->prog, glGetUniformBlockIndex(e->prog, "VSC"), 0);
-        glUniformBlockBinding(e->prog, glGetUniformBlockIndex(e->prog, "VSD"), 1);
-        glUniformBlockBinding(e->prog, glGetUniformBlockIndex(e->prog, "PSC"), 2);
-        glUseProgram(e->prog);
-        for (k = 0; k < 16; k++) {
-            GLint loc = glGetUniformLocation(e->prog, k_samplers[k]);
-            if (loc >= 0)
-                glUniform1i(loc, k);
-        }
         e->vs = vk;
         e->ps = pkh;
         return e->prog;
     }
     return 0;
+}
+
+/* ── Lean programs ──
+ *
+ * The program for one draw state (nv2a_hlsl.h, Nv2aHlslPsLean), as
+ * nv2a_d3d11.c has them: the texture kinds and the alpha test written in, so
+ * the driver drops the branches and mostly the discard. Compiled and linked
+ * by a worker on a context of its own that shares objects with this one; the
+ * general program draws until then, so nothing here can hold up a frame. No
+ * second context, no lean programs. RECOMP_GPU_LEAN_SHADERS=0 turns them
+ * off; "compare" draws half a second with and half a second without, in
+ * turns, and reports what each cost the CPU and the GPU (gpu_time): the same
+ * ride for both, which two runs never are. */
+#define LEAN_SLOTS 4096
+#define LEAN_FAILED 0xFFFFFFFFu
+
+typedef struct {
+    uint64_t key;
+    GLuint   prog;              /* 0: being made; LEAN_FAILED */
+} GlLean;
+
+typedef struct LeanJob {
+    struct LeanJob *next;
+    GlLean *slot;
+    size_t vs_len, ps_len;
+    char src[1];                /* the vertex shader, then the pixel shader */
+} LeanJob;
+
+static GlLean s_lean[LEAN_SLOTS];
+static LeanJob *s_lean_head, *s_lean_tail;
+static pthread_mutex_t s_lean_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_lean_wake = PTHREAD_COND_INITIALIZER;
+static int s_lean_on;           /* 0: off; 1: the worker takes jobs */
+static SDL_Window *s_lean_win;
+static SDL_GLContext s_lean_ctx;
+static uint32_t s_lean_made, s_lean_draws, s_lean_general;
+static int s_lean_compare, s_lean_rest;     /* compare: this frame goes without */
+
+static void *lean_worker(void *unused)
+{
+    int ok;
+
+    (void)unused;
+#if defined(__ANDROID__)
+    /* The one window is the renderer's: a context without a surface. */
+    ok = egl_bind((EGLContext)s_lean_ctx);
+#else
+    ok = SDL_GL_MakeCurrent(s_lean_win, s_lean_ctx) == 0;
+#endif
+    if (!ok) {
+        fprintf(stderr, "  [GL] lean shaders off: no context on the worker (%s)\n",
+                SDL_GetError());
+        __atomic_store_n(&s_lean_on, 0, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    for (;;) {
+        LeanJob *j;
+        GLuint vs, ps, prog = 0;
+
+        pthread_mutex_lock(&s_lean_lock);
+        while (!s_lean_head)
+            pthread_cond_wait(&s_lean_wake, &s_lean_lock);
+        j = s_lean_head;
+        if (!(s_lean_head = j->next))
+            s_lean_tail = NULL;
+        pthread_mutex_unlock(&s_lean_lock);
+
+        vs = compile(GL_VERTEX_SHADER, j->src, j->vs_len);
+        ps = vs ? compile(GL_FRAGMENT_SHADER, j->src + j->vs_len, j->ps_len) : 0;
+        if (vs && ps)
+            prog = link_program(vs, ps);
+        if (vs)
+            glDeleteShader(vs);
+        if (ps)
+            glDeleteShader(ps);
+        glFinish();             /* done before the other context uses it */
+        __atomic_store_n(&j->slot->prog, prog ? prog : LEAN_FAILED, __ATOMIC_RELEASE);
+        free(j);
+    }
+    return NULL;
+}
+
+/* Called once with the back end's context current, which it stays. */
+static void lean_init(void)
+{
+    const char *e = getenv("RECOMP_GPU_LEAN_SHADERS");
+    pthread_t th;
+
+    if (e && *e == '0')
+        return;
+    s_lean_compare = e && !strcmp(e, "compare");
+#if !defined(__ANDROID__)
+    /* GLX wants a drawable for every current context. */
+    s_lean_win = SDL_CreateWindow("nv2a_gl lean", 0, 0, 16, 16,
+                                  SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+    make_current();
+#endif
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+    s_lean_ctx = SDL_GL_CreateContext(s_lean_win ? s_lean_win : s_win);
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+    make_current();
+    if (!s_lean_ctx) {
+        fprintf(stderr, "  [GL] lean shaders off: no second context (%s)\n", SDL_GetError());
+        return;
+    }
+    s_lean_on = 1;
+    if (pthread_create(&th, NULL, lean_worker, NULL) != 0)
+        s_lean_on = 0;
+    else
+        pthread_detach(th);
+}
+
+/* The lean program for a draw whose general one is `prog`, or `prog`. */
+static GLuint lean_for(const Nv2aHwDraw *d, const Nv2aHlslPsParams *psd, GLuint prog)
+{
+    static char src[256 * 1024];
+    struct { uint64_t vs, ps; Nv2aHlslPsLean lean; } key;
+    uint64_t h;
+    uint32_t i;
+
+    if (!__atomic_load_n(&s_lean_on, __ATOMIC_ACQUIRE) || psd->atest[3]
+        || s_lean_rest)
+        return prog;
+    s_lean_draws++;
+    memset(&key, 0, sizeof key);
+    key.vs = s_cur_vk;
+    key.ps = s_cur_pk;
+    nv2a_hlsl_ps_lean_key(psd, &key.lean);
+    h = hash64(&key, sizeof key, 0x9E3779B97F4A7C15ull) | 1u;
+    for (i = 0; i < 16; i++) {
+        GlLean *e = &s_lean[(h + i) % LEAN_SLOTS];
+
+        if (e->key == h) {
+            GLuint p = __atomic_load_n(&e->prog, __ATOMIC_ACQUIRE);
+            if (p && p != LEAN_FAILED)
+                return p;
+            break;
+        }
+        if (!e->key) {
+            int wc = 0;
+            size_t nv = d->use_vp ? nv2a_glsl_vs(d->vp, src, sizeof src, &wc)
+                                  : nv2a_glsl_vs_passthrough(src, sizeof src);
+            size_t np = nv ? nv2a_glsl_ps_lean(&s_cur_psk, &key.lean, src + nv,
+                                               sizeof src - nv) : 0;
+            LeanJob *j = np ? (LeanJob *)malloc(sizeof *j + nv + np) : NULL;
+
+            e->key = h;
+            if (!j) {
+                e->prog = LEAN_FAILED;
+                break;
+            }
+            j->next = NULL;
+            j->slot = e;
+            j->vs_len = nv;
+            j->ps_len = np;
+            memcpy(j->src, src, nv + np);
+            pthread_mutex_lock(&s_lean_lock);
+            if (s_lean_tail)
+                s_lean_tail->next = j;
+            else
+                s_lean_head = j;
+            s_lean_tail = j;
+            pthread_cond_signal(&s_lean_wake);
+            pthread_mutex_unlock(&s_lean_lock);
+            s_lean_made++;
+            break;
+        }
+    }
+    s_lean_general++;
+    return prog;
 }
 
 /* ── Textures ── */
@@ -1138,7 +1485,8 @@ static PackEntry *tex_pack_lookup(const Nv2aHwTexture *t, const GlTexture *e)
             pthread_t th;
             s_have_s3tc = epoxy_has_gl_extension("GL_EXT_texture_compression_s3tc");
             s_have_bptc = epoxy_gl_version() >= 42
-                       || epoxy_has_gl_extension("GL_ARB_texture_compression_bptc");
+                       || epoxy_has_gl_extension("GL_ARB_texture_compression_bptc")
+                       || epoxy_has_gl_extension("GL_EXT_texture_compression_bptc"); /* ES */
             s_pack_sync = sy && *sy && *sy != '0';
             tailmap_load();
             if (!s_pack_sync) {
@@ -1578,6 +1926,7 @@ static int draw_init(void)
     /* No depth clip, as the D3D11 path (and the software one) draw. */
     if (!s_es || epoxy_has_gl_extension("GL_EXT_depth_clamp"))
         glEnable(GL_DEPTH_CLAMP);
+    lean_init();
     return 1;
 }
 
@@ -1881,10 +2230,11 @@ static void draw_impl(const Nv2aHwDraw *d)
 
     MARK(5);
     /* Fixed function: NV2A's values are GL's enums. */
-    glUseProgram(prog);
+    glUseProgram(lean_for(d, &psd, prog));
     glEnable(GL_SCISSOR_TEST);
-    glScissor((GLint)(d->clip_x * gpu_scale()), (GLint)(d->clip_y * gpu_scale()),
-              (GLsizei)(d->clip_w * gpu_scale()), (GLsizei)(d->clip_h * gpu_scale()));
+    glScissor((GLint)gpu_px(d->clip_x), (GLint)gpu_px(d->clip_y),
+              (GLsizei)(gpu_px(d->clip_x + d->clip_w) - gpu_px(d->clip_x)),
+              (GLsizei)(gpu_px(d->clip_y + d->clip_h) - gpu_px(d->clip_y)));
     glColorMask((d->color_mask & 0x00010000u) != 0, (d->color_mask & 0x00000100u) != 0,
                 (d->color_mask & 0x00000001u) != 0, (d->color_mask & 0x01000000u) != 0);
     if (d->blend_enable) {
@@ -2040,8 +2390,7 @@ static uint32_t yuv_argb(int y, int u, int v)
 static void overlay_compose(const GlOverlay *o, uint32_t *px, uint32_t w, uint32_t h)
 {
     const uint8_t *src = guest() + o->va;
-    const uint32_t S = (uint32_t)gpu_scale();
-    const uint32_t ox = o->x * S, oy = o->y * S, ow = o->ow * S, oh = o->oh * S;
+    const uint32_t ox = gpu_px(o->x), oy = gpu_px(o->y), ow = gpu_px(o->ow), oh = gpu_px(o->oh);
     const XboxOverlaySource *rep = g_xbox_overlay_source;
     uint32_t dy, dx;
 
@@ -2155,18 +2504,108 @@ static void overlay_tick(void)
     if (now_ns() - s_last_present_ns < 16000000ull || !overlay_read(&o))
         return;
     if (!s_base) {                    /* nothing flipped yet: black, big enough */
-        const uint32_t S = (uint32_t)gpu_scale();
-        if (s_base_w < 640 * S)
-            s_base_w = 640 * S, s_base_h = 480 * S;
-        if ((o.x + o.ow) * S > s_base_w)
-            s_base_w = (o.x + o.ow) * S;
-        if ((o.y + o.oh) * S > s_base_h)
-            s_base_h = (o.y + o.oh) * S;
+        if (s_base_w < gpu_px(640))
+            s_base_w = gpu_px(640), s_base_h = gpu_px(480);
+        if (gpu_px(o.x + o.ow) > s_base_w)
+            s_base_w = gpu_px(o.x + o.ow);
+        if (gpu_px(o.y + o.oh) > s_base_h)
+            s_base_h = gpu_px(o.y + o.oh);
         if (!keep(&s_base, &s_base_cap, (size_t)s_base_w * s_base_h))
             return;
         memset(s_base, 0, (size_t)s_base_w * s_base_h * 4);
     }
     present((const uint8_t *)s_base, s_base_w, s_base_h);
+}
+
+/* The on-screen controls (src/input/touch_input.h) over the window: every
+ * shape is a round-ended line, its edge worked out in the pixel shader, so
+ * they are sharp at any size. The title's state it changes is either set
+ * again by each draw (program, blend, depth, stencil) or put back here. */
+#define TOUCH_BATCH 48
+static void touch_draw(int ww, int wh)
+{
+    static const char *vs =
+        "uniform vec4 s[144]; uniform vec2 view;\n"
+        "flat out vec4 line; flat out vec4 size; flat out vec4 col; out vec2 at;\n"
+        "void main() {\n"
+        "  line = s[gl_InstanceID * 3]; size = s[gl_InstanceID * 3 + 1]; col = s[gl_InstanceID * 3 + 2];\n"
+        "  vec2 lo = min(line.xy, line.zw) - size.x - 1.5, hi = max(line.xy, line.zw) + size.x + 1.5;\n"
+        "  at = mix(lo, hi, vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)));\n"
+        "  gl_Position = vec4(at.x / view.x * 2.0 - 1.0, 1.0 - at.y / view.y * 2.0, 0.0, 1.0);\n"
+        "}\n";
+    static const char *fs =
+        "flat in vec4 line; flat in vec4 size; flat in vec4 col; in vec2 at; out vec4 o;\n"
+        "void main() {\n"
+        "  vec2 d = line.zw - line.xy, p = at - line.xy;\n"
+        "  float n = dot(d, d), t = n > 0.0 ? clamp(dot(p, d) / n, 0.0, 1.0) : 0.0;\n"
+        "  float r = length(p - d * t), a = clamp(size.x - r + 0.5, 0.0, 1.0);\n"
+        "  if (size.y > 0.0) a *= clamp(r - size.y + 0.5, 0.0, 1.0);\n"
+        "  o = vec4(col.rgb, col.a * a);\n"
+        "}\n";
+    static GLuint prog, vao;
+    static GLint u_s, u_view;
+    static int state;                       /* 0 not made, 1 made, -1 failed */
+    XboxTouchShape shapes[XBOX_TOUCH_MAX_SHAPES];
+    int n, i, k;
+
+    xbox_TouchSetView(ww, wh);
+    if (state < 0 || (n = xbox_TouchShapes(shapes, XBOX_TOUCH_MAX_SHAPES)) == 0)
+        return;
+    if (!state) {
+        const char *head = s_es ? "#version 320 es\nprecision highp float;\nprecision highp int;\n"
+                                : "#version 330 core\n";
+        char *src = (char *)malloc(4096);
+        GLuint v = 0, f = 0;
+        GLint ok = 0;
+        if (src) {
+            snprintf(src, 4096, "%s%s", head, vs);
+            v = compile(GL_VERTEX_SHADER, src, strlen(src));
+            snprintf(src, 4096, "%s%s", head, fs);
+            f = compile(GL_FRAGMENT_SHADER, src, strlen(src));
+        }
+        free(src);
+        if (v && f) {
+            prog = glCreateProgram();
+            glAttachShader(prog, v);
+            glAttachShader(prog, f);
+            glLinkProgram(prog);
+            glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+        }
+        if (v) glDeleteShader(v);
+        if (f) glDeleteShader(f);
+        state = ok ? 1 : -1;
+        if (!ok) {
+            fprintf(stderr, "  [GL] on-screen controls: the shader failed to build, not drawn\n");
+            return;
+        }
+        u_s = glGetUniformLocation(prog, "s");
+        u_view = glGetUniformLocation(prog, "view");
+        glGenVertexArrays(1, &vao);
+    }
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(prog);
+    glUniform2f(u_view, (float)ww, (float)wh);
+    glBindVertexArray(vao);
+    for (i = 0; i < n; i += TOUCH_BATCH) {
+        float v[TOUCH_BATCH * 12];
+        int m = n - i < TOUCH_BATCH ? n - i : TOUCH_BATCH;
+        for (k = 0; k < m; k++) {
+            const XboxTouchShape *t = &shapes[i + k];
+            float *o = &v[k * 12];
+            o[0] = t->x0; o[1] = t->y0; o[2] = t->x1; o[3] = t->y1;
+            o[4] = t->radius; o[5] = t->inner; o[6] = o[7] = 0;
+            o[8] = t->r; o[9] = t->g; o[10] = t->b; o[11] = t->a;
+        }
+        glUniform4fv(u_s, m * 3, v);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, m);
+    }
+    glBindVertexArray(s_vao);
+    glUseProgram(0);
 }
 
 /* One-window mode: a finished frame (texture tex, sw x sh) onto the window,
@@ -2184,9 +2623,17 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
         glGenBuffers(2, s_pbo);
     }
 
-    SDL_GL_GetDrawableSize(s_win, &ww, &wh);
-    if (ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0)
+#if defined(__ANDROID__)
+    if (!window_begin())
         return;
+#endif
+    SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+    if (ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0) {
+#if defined(__ANDROID__)
+        egl_bind((EGLContext)s_ctx);
+#endif
+        return;
+    }
     {   /* A wide screen (RECOMP_ASPECT, kernel.h): a 16:9 frame drawn with a
          * wider projection is shown at that shape. */
         extern double xbox_AspectRatio(double window_aspect);
@@ -2213,6 +2660,7 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
     glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     glBlitFramebuffer(0, 0, sw, sh, dx, dy + dh, dx + dw, dy, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    touch_draw(ww, wh);
     {   /* RECOMP_GL_WINSHOT=<flip>: the window's own pixels at that flip, as
          * gl_winshot.ppm (bottom row first, as GL reads them), to check
          * this path without a screen grab. */
@@ -2238,7 +2686,11 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
             free(px);
         }
     }
+#if defined(__ANDROID__)
+    window_end();
+#else
     SDL_GL_SwapWindow(s_win);
+#endif
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glColorMask(cm[0], cm[1], cm[2], cm[3]);
     if (scissor)
@@ -2248,19 +2700,22 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
 
 /* Wide screens (RECOMP_ASPECT): the project keeps the title's 2D at 16:9
  * proportions in the middle, so a screen drawn only by 2D (a menu over a
- * full-screen picture) no longer reaches the sides, and what the surface held
- * there frames ago would show. Clear the strips outside the middle 16:9 of
- * the surface just shown, before the title draws into it again; 3D covers
- * them anyway. RECOMP_ASPECT_BARS=0 keeps them. (nv2a_d3d11.c does the same.) */
-static void clear_wide_bars(const GlSurface *e)
+ * full-screen picture) may not reach the sides, and what the surface held
+ * there frames ago would show. Clear the strips outside the middle 16:9 when
+ * the title first draws into a surface that has been shown; 3D covers them
+ * anyway. Not at the present itself: a loading screen is drawn once and shown
+ * many times, and would lose its sides. RECOMP_ASPECT_BARS=0 keeps them.
+ * (nv2a_d3d11.c does the same.) */
+static void clear_wide_bars(GlSurface *e)
 {
     extern double xbox_AspectRatio(double window_aspect);
     static int bars = -1;
-    GLint sw = (GLint)(e->w * (uint32_t)gpu_scale()), sh = (GLint)(e->h * (uint32_t)gpu_scale());
+    GLint sw = (GLint)gpu_px(e->w), sh = (GLint)gpu_px(e->h);
     GLint side, box[4];
     GLboolean scissor, cm[4];
     double a;
 
+    e->bars_due = 0;
     if ((int64_t)sw * 9 <= (int64_t)sh * 15 || (int64_t)sw * 9 >= (int64_t)sh * 17)
         return;
     if (bars < 0) {
@@ -2294,8 +2749,7 @@ static void clear_wide_bars(const GlSurface *e)
 
 static void one_window_present(const GlSurface *e)
 {
-    one_window_blit(e->obj, (GLint)(e->w * (uint32_t)gpu_scale()),
-                    (GLint)(e->h * (uint32_t)gpu_scale()));
+    one_window_blit(e->obj, (GLint)gpu_px(e->w), (GLint)gpu_px(e->h));
 }
 
 /* One-window mode: a frame composed on the CPU (BGRA, the video overlay over
@@ -2381,7 +2835,7 @@ static void flip_impl(uint32_t color_va)
                 shots = v && atoi(v) > 0;
             }
             if (!shots) {
-                clear_wide_bars(e);
+                e->bars_due = 1;
                 return;        /* else read back too, for RECOMP_GL_SHOT */
             }
         }
@@ -2390,8 +2844,8 @@ static void flip_impl(uint32_t color_va)
     /* Start this frame's read. */
     k = s_pbo_next;
     s_pbo_next ^= 1;
-    sw = e->w * (uint32_t)gpu_scale();
-    sh = e->h * (uint32_t)gpu_scale();
+    sw = gpu_px(e->w);
+    sh = gpu_px(e->h);
     need = (size_t)sw * sh * 4;
     glBindBuffer(GL_PIXEL_PACK_BUFFER, s_pbo[k]);
     if (s_pbo_cap[k] < need) {
@@ -2409,7 +2863,7 @@ static void flip_impl(uint32_t color_va)
     s_pbo_w[k] = sw;
     s_pbo_h[k] = sh;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, s_fbo);
-    clear_wide_bars(e);             /* after the read: GL keeps the order */
+    e->bars_due = 1;
 
     /* Show the one started at the last flip. */
     j = k ^ 1;
@@ -2455,11 +2909,70 @@ static void do_draw(const Nv2aHwDraw *d)
     s_ns_draw += now_ns() - t0;
 }
 
+/* What the GPU spent on each frame, flip to flip (RECOMP_GL_PROFILE=1, and
+ * the lean shaders' "compare"): a timer query a frame, read some frames
+ * later. [1] is the frames "compare" drew with the general programs. */
+#define GPU_QUERIES 8
+#ifndef GL_TIME_ELAPSED                 /* ES: GL_EXT_disjoint_timer_query's, */
+#define GL_TIME_ELAPSED 0x88BF          /* the same number and calls */
+#endif
+static uint64_t s_gpu_ns[2], s_gpu_frames[2], s_gpu_cpu[2];
+
+static void gpu_time(void)
+{
+    static GLuint q[GPU_QUERIES];
+    static int state, kind[GPU_QUERIES];
+    static uint64_t n, cpu_at, cpu[GPU_QUERIES];
+    static uint64_t t_switch;
+    /* An extension's function on ES, so not in its headers. */
+    static void (*result64)(GLuint, GLenum, uint64_t *);
+    int k;
+
+    if (!state) {
+        state = (s_lean_compare || getenv("RECOMP_GL_PROFILE"))
+                && (s_es ? epoxy_has_gl_extension("GL_EXT_disjoint_timer_query")
+                         : epoxy_gl_version() >= 33) ? 1 : -1;
+        result64 = (void (*)(GLuint, GLenum, uint64_t *))
+            SDL_GL_GetProcAddress(s_es ? "glGetQueryObjectui64vEXT" : "glGetQueryObjectui64v");
+        if (!result64)
+            state = -1;
+        if (state == 1)
+            glGenQueries(GPU_QUERIES, q);
+    }
+    if (state < 0)
+        return;
+    if (n) {
+        glEndQuery(GL_TIME_ELAPSED);
+        cpu[(n - 1) % GPU_QUERIES] = s_ns_draw - cpu_at;
+    }
+    cpu_at = s_ns_draw;
+    if (s_lean_compare && now_ns() - t_switch > 500000000ull) {
+        t_switch = now_ns();
+        s_lean_rest = !s_lean_rest;
+    }
+    k = (int)(n % GPU_QUERIES);
+    if (n >= GPU_QUERIES) {
+        GLuint ready = 0;
+        glGetQueryObjectuiv(q[k], GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) {
+            uint64_t ns = 0;
+            result64(q[k], GL_QUERY_RESULT, &ns);
+            s_gpu_ns[kind[k]] += ns;
+            s_gpu_cpu[kind[k]] += cpu[k];
+            s_gpu_frames[kind[k]]++;
+        }
+    }
+    kind[k] = s_lean_rest;
+    glBeginQuery(GL_TIME_ELAPSED, q[k]);
+    n++;
+}
+
 static void do_flip(uint32_t color_va)
 {
     uint64_t t0 = now_ns();
     flip_impl(color_va);
     s_ns_flip += now_ns() - t0;
+    gpu_time();
 }
 
 /* ── The render thread ───────────────────────────────────────────────────
@@ -2950,7 +3463,7 @@ static void vis_write(uint32_t va, uint64_t samples)
     s[0] = (uint32_t)now;
     s[1] = (uint32_t)(now >> 32);
     /* In the guest's pixels: a scaled surface has S*S samples for each. */
-    s[2] = (uint32_t)(samples / (uint64_t)(gpu_scale() * gpu_scale()));
+    s[2] = (uint32_t)((double)samples / ((double)gpu_scale() * gpu_scale()) + 0.5);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     s[3] = 0;                                      /* done */
     s_vis_cache_va[k] = va;
@@ -3015,7 +3528,11 @@ static void do_zpass(int on)
         s_vis_last = s_vis_open;
         s_vis_open = NULL;
     }
-    if (!on)
+    /* Mesa's D3D12 driver (WSL; seen in 25.2.8) can call itself until the
+     * stack is gone when a visibility test is running, on a level with many
+     * lamps. A report without a test says "nothing seen". RECOMP_GL_VIS=1
+     * tests anyway. */
+    if (!on || s_no_vis)
         return;
     vis_poll();
     for (i = 0; i < VIS_SLOTS && s_vis[i].state; i++)
@@ -3116,6 +3633,25 @@ void nv2a_gl_report(void)
             (unsigned long long)s_draws, (unsigned long long)s_skipped,
             (unsigned long long)s_tex_uploads, (unsigned long long)s_compile_fail,
             (unsigned long long)s_other_thread);
+    if (s_lean_on)
+        fprintf(stderr, "  [GL] lean programs: %u made; %u of %u draws used a general one\n",
+                s_lean_made, s_lean_general, s_lean_draws);
+    {
+        static uint64_t ns[2], cpu[2], fr[2];
+        int k;
+        for (k = 0; k < 2; k++) {
+            uint64_t f = s_gpu_frames[k] - fr[k];
+            if (f)
+                fprintf(stderr, "  [GL] GPU time%s: %.2f ms a frame, %.2f ms of CPU in draws"
+                                " (%llu frames)\n",
+                        !s_lean_compare ? "" : k ? " with general programs" : " with lean programs",
+                        (double)(s_gpu_ns[k] - ns[k]) / 1e6 / (double)f,
+                        (double)(s_gpu_cpu[k] - cpu[k]) / 1e6 / (double)f, (unsigned long long)f);
+            ns[k] = s_gpu_ns[k];
+            cpu[k] = s_gpu_cpu[k];
+            fr[k] = s_gpu_frames[k];
+        }
+    }
     if (s_pack_on > 0)
         fprintf(stderr, "  [GL] texture pack: %u loaded, %u missed, %u by freed-texture tail\n",
                 s_pack_loaded, s_pack_misses, s_pack_freed);

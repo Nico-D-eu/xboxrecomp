@@ -391,6 +391,26 @@ Two Crimson Skies functions still diverge and are **not yet explained** — one 
 a byte it writes into the scratch buffer, one on its return value. They are
 real signals, not known-benign, and are the next thing to chase.
 
+## Two trees of generated code
+
+A change to how the lifter writes its C, and not to what the C does, has a
+stronger check than vectors: run every function of the title from both trees.
+
+```bash
+py -3 -m tools.recomp.local_regs gen -o gen2
+python3 -m tools.conformance.gen_diff gen gen2
+```
+
+Each pair starts from the same made-up registers and memory. Calls go to a
+stand-in that records the state it got. Both must make the same calls, touch the
+same memory and end in the same state.
+
+Run it with the compiler that builds the title too. For Amped 2, 14,854
+functions agreed under gcc while the game still quit as a level loaded. MSVC at
+/O2 had compiled one function wrongly: a `/` and a `%` with the same operands,
+both now in registers, gave the quotient twice. The same check built with `cl`
+found it.
+
 ## Extending it
 
 Add a case to `cases.py`, or a function to `corpus.py`. Worth going after next:

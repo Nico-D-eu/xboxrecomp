@@ -23,6 +23,7 @@ import sys
 # at startup, so a by-value import would freeze the fallback layout.
 from .config import va_to_file_offset, is_code_address
 from . import config as _config
+from . import local_regs
 from .disasm import Disassembler
 from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      _RESULT_SNAPSHOT_SETTERS, _as_addr_set,
@@ -3643,6 +3644,7 @@ class BatchTranslator:
     """Translates multiple functions and writes C source files."""
 
     entry_stubs = False     # --entry-stubs; see translate_batch_split
+    local_registers = False  # --local-registers; see local_regs.py
 
     def __init__(self, xbe_path, func_json_path, labels_json_path=None,
                  identified_json_path=None, abi_json_path=None,
@@ -3650,10 +3652,13 @@ class BatchTranslator:
                  trace_functions=None, force_returns=None,
                  coalesce_json_paths=None, protected_function_starts=None,
                  icall_sites_json_path=None, back_edge_yield=False,
-                 entry_stubs=False):
+                 entry_stubs=False, local_registers=False):
         """back_edge_yield: RECOMP_BACK_EDGE at every loop back edge
         (--back-edge-yield; off by default). entry_stubs: an unresolved
-        target inside a function enters a copy of it (--entry-stubs)."""
+        target inside a function enters a copy of it (--entry-stubs).
+        local_registers: the guest's registers in C locals (local_regs.py,
+        --local-registers)."""
+        self.local_registers = local_registers
         self.xbe_path = xbe_path
         self.back_edge_yield = back_edge_yield
         self.entry_stubs = entry_stubs
@@ -4127,8 +4132,8 @@ class BatchTranslator:
                 if verbose:
                     print(f"  removed stale chunk {os.path.basename(stale)}")
 
+        texts = []
         for ci, chunk in enumerate(chunks):
-            c_path = os.path.join(output_dir, f"{prefix}_{ci:04d}.c")
             c_lines = [
                 "/**",
                 f" * {_config.banner_name(getattr(self, 'title', None))}"
@@ -4144,8 +4149,18 @@ class BatchTranslator:
             ]
             for addr, name, code in chunk:
                 c_lines.append(code)
+            texts.append("\n".join(c_lines))
 
-            write_if_changed(c_path, "\n".join(c_lines))
+        if self.local_registers and texts:
+            done = local_regs.transform_all(texts)
+            texts = [text for text, _, _ in done]
+            print(f"  registers in locals: {sum(n for _, n, _ in done)} functions; "
+                  f"in memory: {', '.join(s for _, _, left in done for s in left) or 'none'}",
+                  file=sys.stderr)
+
+        for ci, chunk in enumerate(chunks):
+            c_path = os.path.join(output_dir, f"{prefix}_{ci:04d}.c")
+            write_if_changed(c_path, texts[ci])
             generated_files.append(c_path)
 
             if verbose:

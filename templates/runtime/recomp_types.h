@@ -193,6 +193,13 @@ extern uint32_t g_xbox_code_hi;
 #  define RECOMP_TLS _Thread_local
 #endif
 
+/* Out of line, so the usual case stays small where it is inlined. */
+#if defined(_MSC_VER)
+#  define RECOMP_COLD __declspec(noinline)
+#else
+#  define RECOMP_COLD __attribute__((noinline, unused))
+#endif
+
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi;
 
@@ -324,6 +331,16 @@ extern RECOMP_TLS uint16_t g_fp_cc;
  * flags (bits 0-5) are not modelled and read as clear, as the x87 status
  * word's exception byte is not. */
 extern RECOMP_TLS uint32_t g_mxcsr;
+/* div and idiv: 64 bits by 32. Nearly every dividend is 32 bits that cdq or an
+ * xor of edx widened, and a host's 64-bit division is two to four times as
+ * slow as its 32-bit one. */
+static inline uint64_t RECOMP_UDIV(uint64_t n, uint32_t d) {
+    return (n >> 32) ? n / d : (uint32_t)n / d;
+}
+static inline int64_t RECOMP_IDIV(int64_t n, int32_t d) {
+    return n == (int32_t)n && d != -1 ? (int32_t)n / d : n / d;
+}
+
 /* x87 precision control (control word bits 8-9). The stack is double-backed,
  * which matches PC=53 and is close enough for PC=64, but PC=24 -- what the
  * Xbox runs with -- rounds every arithmetic result to float. A title that
@@ -336,8 +353,13 @@ extern RECOMP_TLS uint32_t g_mxcsr;
  * PC narrows the significand only; the exponent keeps the register's range.
  * So a plain (float) cast is right only inside float's range -- outside it,
  * it would turn a large intermediate into inf (and inf*0 into NaN) or flush a
- * tiny one to 0, where the x87 carries on. Those go the long way. */
-static inline double recomp_fp_round24(double x) {
+ * tiny one to 0, where the x87 carries on. Those go the long way.
+ *
+ * This runs after every guest float operation, so the usual case is one cast
+ * and one test, on the exponent of the result: 2..254 is a cast that was
+ * exact in range. (1 is left out: FLT_MIN itself can be the cast of a value
+ * just below it, which 24 bits would have held.) */
+RECOMP_COLD static double recomp_fp_round24_far(double x) {
     double ax = fabs(x);
     int e;
     if ((ax <= 3.4028234663852886e38 && ax >= 1.1754943508222875e-38) || ax == 0.0
@@ -346,7 +368,15 @@ static inline double recomp_fp_round24(double x) {
     x = frexp(x, &e);                      /* |x| in [0.5, 1): float-exact range */
     return ldexp((double)(float)x, e);
 }
+static inline double recomp_fp_round24(double x) {
+    float f = (float)x;
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return ((bits >> 23) & 0xFFu) - 2u < 253u || x == 0.0 ? (double)f : recomp_fp_round24_far(x);
+}
 #define RECOMP_FP_PC(x) ((g_fp_control_word & 0x300u) ? (double)(x) : recomp_fp_round24(x))
+/* The same with the control word in a local (tools/recomp/local_regs.py). */
+#define RECOMP_FP_PCW(cw, x) (((cw) & 0x300u) ? (double)(x) : recomp_fp_round24(x))
 #define RECOMP_FCMP_CC(c) ((uint16_t)((c)==2 ? 0x4500u : (c)<0 ? 0x0100u : (c)>0 ? 0u : 0x4000u))
 /* Values in the existing double-backed stack are all representable as normal
  * x87 extended values, including binary64 subnormals. Empty stack tags and
@@ -751,9 +781,22 @@ static inline RecompXmm XMM_SCALAR_BITS(uint32_t bits) {
 }
 
 /* -- guest memory --
- * Addresses are guest VAs, so they go through MEM32 like every other
- * access. Done lane-wise, which is also unaligned-safe for movups. */
+ * Addresses are guest VAs, so they go through XBOX_PTR like every other
+ * access; the forms are the unaligned ones, for movups. On x86-64 the 16
+ * bytes move at once: four 4-byte moves into the union, read back whole by
+ * the next operation, miss store-to-load forwarding every time. */
 
+#if defined(_M_X64) || defined(__x86_64__)
+static inline RecompXmm XMM_MEM(uint32_t addr) {
+    RecompXmm r;
+    _mm_storeu_ps(r.f, _mm_loadu_ps((const float *)XBOX_PTR(addr)));
+    return r;
+}
+
+static inline void XMM_STORE(uint32_t addr, RecompXmm v) {
+    _mm_storeu_ps((float *)XBOX_PTR(addr), _mm_loadu_ps(v.f));
+}
+#else
 static inline RecompXmm XMM_MEM(uint32_t addr) {
     RecompXmm r;
     r.u[0] = MEM32(addr);      r.u[1] = MEM32(addr + 4);
@@ -765,6 +808,7 @@ static inline void XMM_STORE(uint32_t addr, RecompXmm v) {
     MEM32(addr)      = v.u[0]; MEM32(addr + 4)  = v.u[1];
     MEM32(addr + 8)  = v.u[2]; MEM32(addr + 12) = v.u[3];
 }
+#endif
 
 /* movlps/movhps move 8 bytes into or out of one half, leaving the
  * other half alone. */
@@ -819,10 +863,9 @@ static inline RecompXmm XMM_MOVE_HIGH_TO_LOW(RecompXmm a, RecompXmm b) {
  *    against an independent scalar reference over NaN, infinity and
  *    denormal lanes, which is where the predicates' unordered
  *    behaviour actually shows up.
- * XMM_SHUFFLE stays scalar below: SHUFPS takes a compile-time
- * immediate, MSVC rejects _mm_shuffle_ps with a variable one, and the
- * lifter's literal lands here through a function parameter -- the
- * same reason PSHUFW kept its lane loop. */
+ * XMM_SHUFFLE is a macro below: SHUFPS takes a compile-time immediate and
+ * MSVC rejects _mm_shuffle_ps with a variable one, so the lifter's literal
+ * has to reach it without passing through a parameter. */
 /* These instructions deliberately approximate and treat denormals as zero.
  * Exact division changes Newton refinement and zero-mask idioms. Kept out
  * of the branch below: the scalar .ss forms are lifter output in their own
@@ -1021,18 +1064,22 @@ static inline RecompXmm XMM_UNPACK_HIGH(RecompXmm a, RecompXmm b) {
 
 #endif /* x86-64 XMM intrinsics */
 
-/** shufps: lanes 0-1 selected out of `a`, lanes 2-3 out of `b`. Scalar on
- * every host: the immediate selects a lane index per output lane, MSVC
- * takes _mm_shuffle_ps only with a compile-time constant, and the lifter's
- * literal reaches this through a parameter. At real call sites the
- * compiler inlines the literal and folds the loop to the same moves the
- * instruction would make. */
-static inline RecompXmm XMM_SHUFFLE(RecompXmm a, RecompXmm b, uint32_t imm) {
+/** shufps: lanes 0-1 selected out of `a`, lanes 2-3 out of `b`. The scalar
+ * form takes any immediate; on x86-64 XMM_SHUFFLE is the instruction, and
+ * its immediate has to be a constant, as the lifter's always is. */
+static inline RecompXmm recomp_xmm_shuffle(RecompXmm a, RecompXmm b, uint32_t imm) {
     RecompXmm r;
     r.u[0] = a.u[(imm >> 0) & 3u]; r.u[1] = a.u[(imm >> 2) & 3u];
     r.u[2] = b.u[(imm >> 4) & 3u]; r.u[3] = b.u[(imm >> 6) & 3u];
     return r;
 }
+#if defined(_M_X64) || defined(__x86_64__)
+static inline __m128 recomp_xmm_128(RecompXmm a) { return _mm_loadu_ps(a.f); }
+#define XMM_SHUFFLE(a, b, imm) \
+    RECOMP_XM_FROM128(_mm_shuffle_ps(recomp_xmm_128(a), recomp_xmm_128(b), (imm)))
+#else
+#define XMM_SHUFFLE(a, b, imm) recomp_xmm_shuffle((a), (b), (imm))
+#endif
 
 /* ================================================================
  * Flag computation helpers
@@ -1432,7 +1479,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     /* Skip garbage VAs outside code section + kernel thunk range */ \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1440,7 +1487,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1458,7 +1505,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; break; \
+        g_esp = (saved_esp); g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1466,7 +1513,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
 } while(0)
 
 /* Caller cleanup: a failed call pops only its return address. */
@@ -1478,7 +1525,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
     if (!_fn) _fn = recomp_lookup(_va); \
@@ -1486,7 +1533,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1504,7 +1551,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp = (saved_esp); eax = 0; break; \
+        g_esp = (saved_esp); g_eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1513,7 +1560,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp = (saved_esp); eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp = (saved_esp); g_eax = 0; } \
 } while(0)
 
 /* Caller cleanup: a failed call pops only its return address. */
@@ -1525,7 +1572,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     g_icall_count++; \
     if (!RECOMP_ICALL_IS_CODE(_va)) { \
         recomp_icall_not_code_log(_va); \
-        g_esp += 4; eax = 0; break; \
+        g_esp += 4; g_eax = 0; break; \
     } \
     RECOMP_ICALL_OBSERVE_SITE((site), _va); \
     recomp_func_t _fn = recomp_lookup_manual(_va); \
@@ -1534,7 +1581,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
     if (_fn) { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_RESOLVED); \
                RECOMP_ABI_CALL(_va, _fn); } \
     else { RECOMP_ICALL_OBSERVE(_va, RECOMP_ICALL_SEEN_UNRESOLVED); \
-           recomp_icall_fail_log(_va); g_esp += 4; eax = 0; } \
+           recomp_icall_fail_log(_va); g_esp += 4; g_eax = 0; } \
 } while(0)
 
 /**
@@ -1568,6 +1615,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
  * ================================================================ */
 
 #ifdef RECOMP_GENERATED_CODE
+#ifndef RECOMP_LOCAL_REGS
 #define eax g_eax
 #define ecx g_ecx
 #define edx g_edx
@@ -1575,6 +1623,7 @@ void xbox_GuestCpuPreempt(uint32_t va);
 #define ebx g_ebx
 #define esi g_esi
 #define edi g_edi
+#endif
 
 /* ================================================================
  * MMX register file
@@ -2046,6 +2095,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 
 #endif /* x86-64 MMX intrinsics */
 
+#ifndef RECOMP_LOCAL_REGS
 #define xmm0 g_xmm0
 #define xmm1 g_xmm1
 #define xmm2 g_xmm2
@@ -2054,6 +2104,8 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 #define xmm5 g_xmm5
 #define xmm6 g_xmm6
 #define xmm7 g_xmm7
+#endif
+#ifndef RECOMP_LOCAL_REGS
 #define mm0 g_mm0
 #define mm1 g_mm1
 #define mm2 g_mm2
@@ -2062,6 +2114,7 @@ static inline RecompMmx MMX_PSADBW(RecompMmx a, RecompMmx b) {
 #define mm5 g_mm5
 #define mm6 g_mm6
 #define mm7 g_mm7
+#endif
 /* ebp is NOT global - it's local in each function.
  * For __SEH_prolog/epilog, use g_seh_ebp to bridge. */
 #endif
@@ -2113,6 +2166,24 @@ void recomp_reached(int kind, uint32_t va);
     if (!_reached) { _reached = 1; recomp_reached((_kind), (_va)); } } while (0)
 #else
 #define RECOMP_REACHED(_kind, _va) ((void)0)
+#endif
+
+/* A hardware register at an address the translator knows (local_regs.py).
+ * The title registers the device's functions with xbox_SetDirectMmio; until
+ * then, and outside their range, this is the plain access that traps. */
+uint32_t xbox_MmioRead32(uint32_t va);
+void     xbox_MmioWrite32(uint32_t va, uint32_t value);
+#define RECOMP_MMIO_READ32(va)     xbox_MmioRead32(va)
+#define RECOMP_MMIO_WRITE32(va, v) xbox_MmioWrite32((va), (v))
+
+#ifdef RECOMP_LOCAL_REGS
+/* This file's functions keep the registers in locals of these names and the
+ * guest memory base in _mem (tools/recomp/local_regs.py). RECOMP_RO marks a
+ * register the function never writes: it is no lvalue, so a write that was
+ * overlooked does not compile. */
+#define RECOMP_RO(r) (+(r))
+#undef XBOX_PTR
+#define XBOX_PTR(addr) ((uintptr_t)(uint32_t)(addr) + _mem)
 #endif
 
 #endif /* RECOMP_TYPES_H */
