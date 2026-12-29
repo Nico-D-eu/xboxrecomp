@@ -30,6 +30,9 @@
 #include "../input/touch_input.h"   /* the on-screen controls */
 
 #include <SDL.h>
+#if defined(__ANDROID__)
+#include <SDL_syswm.h>              /* the window's EGL surface */
+#endif
 #include <epoxy/gl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -230,6 +233,107 @@ void xbox_GlWindowAttributes(void)
 #endif
 }
 
+#if defined(__ANDROID__)
+/* ── Android's window surface ──
+ *
+ * The system takes the window's EGL surface away and gives a new one when
+ * the app is hidden, the device sleeps, or a dream (a TV's screen saver)
+ * ends, at any moment, also while the back end starts. SDL moves a context
+ * to the new surface only on the thread that pumps its events, and this back
+ * end draws on another. SDL_GL_MakeCurrent is no help either: with the
+ * surface missing, or no window named, it leaves the thread without a
+ * context and returns success. Every GL call then does nothing: a black
+ * screen, or shaders that "fail to compile" with garbage for a message.
+ *
+ * So the context is bound here with EGL itself, and to no surface: that
+ * draws into framebuffer objects, which is all but the present, and
+ * compiles. The window's surface is taken for a present only, whichever the
+ * window has by then. Holding on to it between presents is not enough: a
+ * title that loads without a flip while the surface goes away uploads its
+ * textures with a dead one current, and on a Shield TV they stay empty. */
+static EGLDisplay s_egl;
+
+/* ctx current on the calling thread without a surface, or with a pixel of
+ * its own where EGL wants one. */
+static int egl_bind(EGLContext ctx)
+{
+    static __thread EGLSurface t_pbuf = EGL_NO_SURFACE;
+    static __thread int t_none = -1;
+
+    if (t_none < 0) {
+        const char *ext = eglQueryString(s_egl, EGL_EXTENSIONS);
+        t_none = ext && strstr(ext, "EGL_KHR_surfaceless_context");
+    }
+    if (t_none && eglMakeCurrent(s_egl, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx))
+        return 1;
+    if (t_pbuf == EGL_NO_SURFACE) {
+        static const EGLint k_size[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+        EGLint want[] = { EGL_CONFIG_ID, 0, EGL_NONE }, n = 0;
+        EGLConfig cfg;
+        if (eglQueryContext(s_egl, ctx, EGL_CONFIG_ID, &want[1])
+            && eglChooseConfig(s_egl, want, &cfg, 1, &n) && n == 1)
+            t_pbuf = eglCreatePbufferSurface(s_egl, cfg, k_size);
+    }
+    return t_pbuf != EGL_NO_SURFACE && eglMakeCurrent(s_egl, t_pbuf, t_pbuf, ctx);
+}
+
+/* The window's surface, bound for a present. 0: it has none (hidden, or
+ * between two), and the frame is not shown. */
+static int window_begin(void)
+{
+    static EGLSurface last = EGL_NO_SURFACE;
+    static const GLenum k_back = GL_BACK;
+    static int gone, said;
+    EGLSurface surf = EGL_NO_SURFACE;
+    SDL_SysWMinfo wm;
+
+    SDL_VERSION(&wm.version);
+    if (SDL_GetWindowWMInfo(s_win, &wm))
+        surf = wm.info.android.surface;
+    if (surf == EGL_NO_SURFACE || !eglMakeCurrent(s_egl, surf, surf, (EGLContext)s_ctx)) {
+        if (!gone && said++ < 20)
+            fprintf(stderr, "  [GL] the window has no surface: frames are not shown\n");
+        gone = 1;
+        return 0;
+    }
+    /* Framebuffer 0 draws to nothing while there is no surface, and NVIDIA's
+     * driver leaves it so when one comes: said again at every present, or
+     * the screen stays black. */
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glDrawBuffers(1, &k_back);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_fbo);
+    if (surf != last || gone) {
+        eglSwapInterval(s_egl, 1);
+        if (said++ < 20)
+            fprintf(stderr, "  [GL] showing frames on the window's surface\n");
+        last = surf;
+        gone = 0;
+    }
+    return 1;
+}
+
+/* The frame shown (unless the surface went meanwhile), the surface let go. */
+static void window_end(void)
+{
+    eglSwapBuffers(s_egl, eglGetCurrentSurface(EGL_DRAW));
+    egl_bind((EGLContext)s_ctx);
+}
+#endif
+
+/* The back end's context, current on this thread. */
+static int make_current(void)
+{
+    if (SDL_GL_MakeCurrent(s_win, s_ctx) != 0)
+        return 0;
+#if defined(__ANDROID__)
+    if (!egl_bind((EGLContext)s_ctx)) {
+        SDL_SetError("no EGL context (0x%x)", (unsigned)eglGetError());
+        return 0;
+    }
+#endif
+    return 1;
+}
+
 static int init(void)
 {
 
@@ -249,7 +353,10 @@ static int init(void)
         s_own_win = 1;
     }
     s_ctx = s_win ? SDL_GL_CreateContext(s_win) : NULL;
-    if (!s_ctx || SDL_GL_MakeCurrent(s_win, s_ctx) != 0) {
+#if defined(__ANDROID__)
+    s_egl = eglGetDisplay(EGL_DEFAULT_DISPLAY);     /* SDL's, set up by it */
+#endif
+    if (!s_ctx || !make_current()) {
         fprintf(stderr, "  [GL] no OpenGL %s context (%s); software rasteriser\n",
                 s_es ? "ES 3.2" : "3.3 core", SDL_GetError());
         if (s_win && s_own_win)
@@ -909,8 +1016,16 @@ static int s_lean_compare, s_lean_rest;     /* compare: this frame goes without 
 
 static void *lean_worker(void *unused)
 {
+    int ok;
+
     (void)unused;
-    if (SDL_GL_MakeCurrent(s_lean_win, s_lean_ctx) != 0) {
+#if defined(__ANDROID__)
+    /* The one window is the renderer's: a context without a surface. */
+    ok = egl_bind((EGLContext)s_lean_ctx);
+#else
+    ok = SDL_GL_MakeCurrent(s_lean_win, s_lean_ctx) == 0;
+#endif
+    if (!ok) {
         fprintf(stderr, "  [GL] lean shaders off: no context on the worker (%s)\n",
                 SDL_GetError());
         __atomic_store_n(&s_lean_on, 0, __ATOMIC_RELEASE);
@@ -956,12 +1071,12 @@ static void lean_init(void)
     /* GLX wants a drawable for every current context. */
     s_lean_win = SDL_CreateWindow("nv2a_gl lean", 0, 0, 16, 16,
                                   SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
-    SDL_GL_MakeCurrent(s_win, s_ctx);
+    make_current();
 #endif
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
     s_lean_ctx = SDL_GL_CreateContext(s_lean_win ? s_lean_win : s_win);
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
-    SDL_GL_MakeCurrent(s_win, s_ctx);
+    make_current();
     if (!s_lean_ctx) {
         fprintf(stderr, "  [GL] lean shaders off: no second context (%s)\n", SDL_GetError());
         return;
@@ -1370,7 +1485,8 @@ static PackEntry *tex_pack_lookup(const Nv2aHwTexture *t, const GlTexture *e)
             pthread_t th;
             s_have_s3tc = epoxy_has_gl_extension("GL_EXT_texture_compression_s3tc");
             s_have_bptc = epoxy_gl_version() >= 42
-                       || epoxy_has_gl_extension("GL_ARB_texture_compression_bptc");
+                       || epoxy_has_gl_extension("GL_ARB_texture_compression_bptc")
+                       || epoxy_has_gl_extension("GL_EXT_texture_compression_bptc"); /* ES */
             s_pack_sync = sy && *sy && *sy != '0';
             tailmap_load();
             if (!s_pack_sync) {
@@ -2507,9 +2623,17 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
         glGenBuffers(2, s_pbo);
     }
 
-    SDL_GL_GetDrawableSize(s_win, &ww, &wh);
-    if (ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0)
+#if defined(__ANDROID__)
+    if (!window_begin())
         return;
+#endif
+    SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+    if (ww <= 0 || wh <= 0 || sw <= 0 || sh <= 0) {
+#if defined(__ANDROID__)
+        egl_bind((EGLContext)s_ctx);
+#endif
+        return;
+    }
     {   /* A wide screen (RECOMP_ASPECT, kernel.h): a 16:9 frame drawn with a
          * wider projection is shown at that shape. */
         extern double xbox_AspectRatio(double window_aspect);
@@ -2562,7 +2686,11 @@ static void one_window_blit(GLuint tex, GLint sw, GLint sh)
             free(px);
         }
     }
+#if defined(__ANDROID__)
+    window_end();
+#else
     SDL_GL_SwapWindow(s_win);
+#endif
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glColorMask(cm[0], cm[1], cm[2], cm[3]);
     if (scissor)
