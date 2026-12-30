@@ -60,6 +60,12 @@ def main():
         help="Force re-analysis even if cache is valid",
     )
     parser.add_argument(
+        "--no-listing",
+        action="store_true",
+        help="Leave out the assembly listings (asm/, for people to read; "
+             "no later step uses them)",
+    )
+    parser.add_argument(
         "--extra-sections",
         default=None,
         help="Comma-separated list of additional section names to treat as code "
@@ -111,6 +117,7 @@ def main():
             force=args.force,
             extra_sections=extra,
             seed_functions=seed_funcs,
+            listing=not args.no_listing,
         )
         success = disassembler.run()
         sys.exit(0 if success else 1)

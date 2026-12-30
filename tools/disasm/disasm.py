@@ -38,7 +38,8 @@ class Disassembler:
                  verbose: bool = False,
                  force: bool = False,
                  extra_sections: Optional[list] = None,
-                 seed_functions: Optional[list] = None):
+                 seed_functions: Optional[list] = None,
+                 listing: bool = True):
         self.xbe_path = xbe_path
         self.analysis_json = analysis_json
         self.output_dir = output_dir or config.DEFAULT_OUTPUT_DIR
@@ -48,6 +49,7 @@ class Disassembler:
         self.force = force
         self.extra_sections = extra_sections or []
         self.seed_functions = seed_functions or []
+        self.listing = listing
 
         # Components (initialized during run)
         self.image: Optional[BinaryImage] = None
@@ -273,7 +275,8 @@ class Disassembler:
             writer = OutputWriter(
                 self.output_dir, self.engine, self.func_detector,
                 self.xrefs, self.labels, self.image, self.strings)
-            writer.write_all(sections_to_disasm=sections, verbose=self.verbose)
+            writer.write_all(sections_to_disasm=sections if self.listing else None,
+                             verbose=self.verbose)
 
             # Save cache
             json_path = self._find_analysis_json()

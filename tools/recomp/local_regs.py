@@ -523,13 +523,56 @@ def transform(text):
     return localize_file(direct_mmio(text))
 
 
+def _forked_map(fn, items, jobs):
+    """map() on forked children, for a Python without multiprocessing's
+    semaphores (Android's): each child takes every jobs-th item and leaves its
+    results in a temporary file. A child that fails has its share done here."""
+    import pickle
+    import tempfile
+
+    done = [None] * len(items)
+    children = []
+    sys.stdout.flush()
+    sys.stderr.flush()
+    for k in range(1, jobs):
+        fd, path = tempfile.mkstemp(prefix="local_regs")
+        pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    pickle.dump([fn(x) for x in items[k::jobs]], f)
+                code = 0
+            finally:
+                os._exit(code)
+        os.close(fd)
+        children.append((k, pid, path))
+    done[0::jobs] = [fn(x) for x in items[0::jobs]]
+    for k, pid, path in children:
+        _, status = os.waitpid(pid, 0)
+        if status == 0:
+            with open(path, "rb") as f:
+                done[k::jobs] = pickle.load(f)
+        else:
+            done[k::jobs] = [fn(x) for x in items[k::jobs]]
+        os.unlink(path)
+    return done
+
+
+def _map(fn, items, jobs=None):
+    """map() over many files at once, on several processes."""
+    jobs = min(jobs or os.cpu_count() or 1, len(items), 8)
+    if jobs <= 1:
+        return [fn(x) for x in items]
+    if sys.platform == "android":
+        return _forked_map(fn, items, jobs)
+    with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
+        return list(pool.map(fn, items))
+
+
 def transform_all(texts, jobs=None):
     """transform() over many files at once, on several processes."""
-    jobs = min(jobs or os.cpu_count() or 1, len(texts), 8)
-    if jobs > 1:
-        with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
-            return list(pool.map(transform, texts))
-    return [transform(t) for t in texts]
+    return _map(transform, texts, jobs)
 
 
 def _one(job):
@@ -549,12 +592,7 @@ def localize_dir(gen_dir, out_dir=None, jobs=None):
     out_dir = out_dir or gen_dir
     names = [n for n in sorted(os.listdir(gen_dir)) if re.fullmatch(r"recomp_\d+\.c", n)]
     work = [(os.path.join(gen_dir, n), os.path.join(out_dir, n)) for n in names]
-    jobs = min(jobs or os.cpu_count() or 1, len(work), 8)
-    if jobs > 1:
-        with concurrent.futures.ProcessPoolExecutor(jobs) as pool:
-            done = list(pool.map(_one, work))
-    else:
-        done = [_one(w) for w in work]
+    done = _map(_one, work, jobs)
     for name, (_, skipped) in zip(names, done):
         for s in skipped:
             print("  registers left in memory: %s (%s)" % (s, name))
