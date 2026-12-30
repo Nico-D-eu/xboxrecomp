@@ -2026,6 +2026,25 @@ static uint32_t s_draw_count;       /* vertices the draw reads from index 0, if 
 /* Geometry the batches have put together: vertices in the ring, triangles'
  * indices from vb_at. idx NULL: none, the draw brings its own. */
 static struct { const uint16_t *idx; uint32_t nidx, vb_at; } s_ready;
+static uint8_t *s_cmd;              /* the packets' ring; NULL without a render thread */
+
+/* The vertices of queued draws, written by the executor's thread straight
+ * into memory the GPU reads (persistent mappings only; s_q.map is NULL
+ * without them, and the vertices then travel in the packets). A ring of
+ * Q_PARTS parts, counted on and on: part n lies at n % Q_PARTS. A draw's
+ * vertices lie in one part. The render thread fences a part when the first
+ * draw of a later one arrives and counts it free once the GPU has passed the
+ * fence; the executor waits for that before it writes there again. */
+#define Q_PARTS 4
+#define Q_PART_BYTES (8u << 20)
+static struct {
+    GLuint   buf;
+    uint8_t *map;
+    uint32_t part, pos;             /* the executor's: where it writes */
+    uint32_t reading;               /* the render thread's: the part of the last draw */
+    uint32_t freed;                 /* parts the GPU is done with (atomic) */
+    GLsync   fence[Q_PARTS];
+} s_q;
 static uint64_t s_calls;            /* draw calls made, for the title's s_draws */
 
 /* Make the layout's object current. 0: no room for another. */
@@ -2058,7 +2077,7 @@ static int layout_bind(const GlLayout *l)
         glVertexAttribBinding(a, l->attr[a].stream);
     }
     if (l->streams == 1)
-        glBindVertexBuffer(0, s_vring.buf, 0, (GLsizei)l->stride[0]);
+        glBindVertexBuffer(0, s_q.map ? s_q.buf : s_vring.buf, 0, (GLsizei)l->stride[0]);
     return 1;
 }
 
@@ -2123,7 +2142,14 @@ static int draw_init(void)
     s_vab = s_es || epoxy_gl_version() >= 43
          || epoxy_has_gl_extension("GL_ARB_vertex_attrib_binding");
     forget_state();
-    ring_init(&s_vring, GL_ARRAY_BUFFER, 32u << 20);
+    if (s_persistent && s_cmd) {
+        GlRing r;
+        memset(&r, 0, sizeof r);
+        ring_init(&r, GL_ARRAY_BUFFER, Q_PARTS * Q_PART_BYTES);
+        s_q.buf = r.buf;
+        s_q.map = r.map;
+    }
+    ring_init(&s_vring, GL_ARRAY_BUFFER, s_q.map ? 8u << 20 : 32u << 20);
     ring_init(&s_iring, GL_ELEMENT_ARRAY_BUFFER, 8u << 20);
     ring_init(&s_uring, GL_UNIFORM_BUFFER, 16u << 20);
     /* No depth clip, as the D3D11 path (and the software one) draw. */
@@ -2259,7 +2285,7 @@ static void draw_impl(const Nv2aHwDraw *d)
 
     if (!on_thread())
         return;
-    s_draws += !s_ready.idx;
+    s_draws += !s_ready.idx || s_draw_count;
     if (s_plain)
         forget_state();
     if (d->idx_count < 3 || !d->comb || (d->use_vp && !d->vp))
@@ -2267,7 +2293,7 @@ static void draw_impl(const Nv2aHwDraw *d)
     nidx = s_ready.idx ? s_ready.nidx : tri_indices(d->prim, d->idx_count);
     if (!nidx)
         return;
-    if (s_ready.idx) {
+    if (s_ready.idx && !s_draw_count) {
         lo = hi = 0;
     } else if (s_draw_count) {      /* queue_draw has been through them */
         lo = 0;
@@ -2330,7 +2356,7 @@ static void draw_impl(const Nv2aHwDraw *d)
         layout.attr[a].at = (uint16_t)(at->offset - st[s].base);
     }
     layout.streams = nstreams;
-    vab = s_vab && !s_plain && nstreams && nstreams <= 4;
+    vab = s_vab && !s_plain && nstreams && nstreams <= 4 && (!s_q.map || s_ready.idx);
     for (i = 0; i < nstreams; i++) {
         if (i < 4)
             layout.stride[i] = st[i].stride;
@@ -2385,13 +2411,13 @@ static void draw_impl(const Nv2aHwDraw *d)
             base_vertex = (GLint)(vb_at / st[0].stride);
         else
             for (i = 0; i < nstreams; i++)
-                glBindVertexBuffer(i, s_vring.buf, (GLintptr)(vb_at + st[i].at),
+                glBindVertexBuffer(i, s_q.map ? s_q.buf : s_vring.buf, (GLintptr)(vb_at + st[i].at),
                                    (GLsizei)st[i].stride);
     } else {
         vab = 0;
         if (s_cur_vao != s_vao)
             glBindVertexArray(s_cur_vao = s_vao);
-        glBindBuffer(GL_ARRAY_BUFFER, s_vring.buf);
+        glBindBuffer(GL_ARRAY_BUFFER, s_ready.idx ? s_q.buf : s_vring.buf);
     }
     for (a = 0; a < 16 && !vab; a++) {
         const Nv2aHwAttr *at = &d->attr[a];
@@ -3360,7 +3386,10 @@ typedef struct {
     Nv2aHwDraw d;
     float      cur[16][4];
     uint32_t   nidx, blob_bytes, count;     /* count: the largest index + 1 */
-    /* uint32_t idx[nidx]; then the vertex blob, 16-aligned */
+    uint32_t   tris16;                      /* the indices: a triangle list of uint16_t */
+    uint32_t   placed, vb_part, vb_at;      /* the vertices are in s_q, there */
+    /* the indices (uint32_t unless tris16); then, 16-aligned, the vertices
+     * unless they are placed (with RECOMP_GL_REPLAY: also when they are) */
 } PktDraw;
 
 typedef struct { PktHdr h; Nv2aHwDraw d; uint32_t flags, color, zclear; } PktClear;
@@ -3378,8 +3407,9 @@ typedef struct {
 typedef struct { PktHdr h; Nv2aCombiner comb; } PktComb;
 typedef struct { PktHdr h; uint32_t a; } PktVis;   /* ZPASS: enable; REPORT: slot */
 
-#define CMD_RING_BYTES (64u << 20)
-static uint8_t        *s_cmd;
+/* 64 MB for vertices in the packets, 16 with the vertices in s_q. */
+#define CMD_RING_MOST (64u << 20)
+static uint32_t        s_cmd_bytes = CMD_RING_MOST;
 static uint64_t        s_cmd_head, s_cmd_tail;    /* bytes ever written / read */
 static int             s_consumer_idle, s_threaded;
 static pthread_mutex_t s_cmd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3412,18 +3442,18 @@ static uint8_t *cmd_reserve(uint32_t bytes)
     for (;;) {
         uint64_t head = __atomic_load_n(&s_cmd_head, __ATOMIC_RELAXED);
         uint64_t tail = __atomic_load_n(&s_cmd_tail, __ATOMIC_ACQUIRE);
-        uint32_t pos = (uint32_t)(head % CMD_RING_BYTES), need = bytes;
+        uint32_t pos = (uint32_t)(head % s_cmd_bytes), need = bytes;
 
-        if (pos + bytes > CMD_RING_BYTES)
-            need += CMD_RING_BYTES - pos;        /* the wrap, then the packet */
-        if ((uint64_t)CMD_RING_BYTES - (head - tail) >= need) {
-            if (pos + bytes > CMD_RING_BYTES) {
-                if (CMD_RING_BYTES - pos >= sizeof(PktHdr)) {
+        if (pos + bytes > s_cmd_bytes)
+            need += s_cmd_bytes - pos;        /* the wrap, then the packet */
+        if ((uint64_t)s_cmd_bytes - (head - tail) >= need) {
+            if (pos + bytes > s_cmd_bytes) {
+                if (s_cmd_bytes - pos >= sizeof(PktHdr)) {
                     PktHdr *w = (PktHdr *)(s_cmd + pos);
                     w->type = PKT_WRAP;
-                    w->bytes = CMD_RING_BYTES - pos;
+                    w->bytes = s_cmd_bytes - pos;
                 }
-                __atomic_store_n(&s_cmd_head, head + (CMD_RING_BYTES - pos), __ATOMIC_RELEASE);
+                __atomic_store_n(&s_cmd_head, head + (s_cmd_bytes - pos), __ATOMIC_RELEASE);
                 continue;
             }
             return s_cmd + pos;
@@ -3481,6 +3511,57 @@ static void send_state(const Nv2aHwDraw *d)
     }
 }
 
+/* n bytes for the vertices of one draw, at a multiple of align. */
+static uint8_t *q_alloc(uint32_t n, uint32_t align, uint32_t *part, uint32_t *at)
+{
+    uint32_t start = s_q.part % Q_PARTS * Q_PART_BYTES;
+    uint32_t p = (start + s_q.pos + align - 1) / align * align;
+
+    if (p + n > start + Q_PART_BYTES) {
+        s_q.part++;
+        start = s_q.part % Q_PARTS * Q_PART_BYTES;
+        p = (start + align - 1) / align * align;
+        while (s_q.part - __atomic_load_n(&s_q.freed, __ATOMIC_ACQUIRE) >= Q_PARTS) {
+            struct timespec ts = { 0, 200000 };
+            cmd_wake();                          /* an idle render thread looks at the fences */
+            nanosleep(&ts, NULL);
+        }
+    }
+    s_q.pos = p + n - start;
+    *part = s_q.part;
+    *at = p;
+    return s_q.map + p;
+}
+
+/* The render thread's side: a draw from this part is next. */
+static void batch_flush(void);
+static int  s_recording;
+static void q_poll(void)
+{
+    /* A frame that will be replayed is still needed. */
+    while (!s_recording && s_q.freed != s_q.reading) {
+        GLsync *f = &s_q.fence[s_q.freed % Q_PARTS];
+        if (*f) {
+            GLenum r = glClientWaitSync(*f, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+            if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED)
+                return;
+            glDeleteSync(*f);
+            *f = 0;
+        }
+        __atomic_store_n(&s_q.freed, s_q.freed + 1, __ATOMIC_RELEASE);
+    }
+}
+
+static void q_reading(uint32_t part)
+{
+    if ((int32_t)(part - s_q.reading) <= 0)      /* this one, or a replay */
+        return;
+    batch_flush();
+    for (; s_q.reading != part; s_q.reading++)
+        s_q.fence[s_q.reading % Q_PARTS] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    q_poll();
+}
+
 /* Snapshot a draw: which bytes of which streams it reads, copied, with the
  * indices rebased so the copy starts at index 0. */
 static void queue_draw(const Nv2aHwDraw *d)
@@ -3488,12 +3569,15 @@ static void queue_draw(const Nv2aHwDraw *d)
     const uint8_t *mem = d->inline_base ? d->inline_base : guest();
     struct { uint32_t base, stride, end; } st[16];
     uint32_t stream_of[16], nstreams = 0, lo = 0xFFFFFFFFu, hi = 0, i, a, count;
-    uint32_t blob = 0, blob_off[16], span[16], src[16], total;
+    uint32_t blob = 0, blob_off[16], span[16], src[16], total, idx_bytes, nidx;
+    static int keep = -1;                        /* a replay needs the vertices again */
+    int placed, tris16;
     PktDraw *p;
-    uint32_t *idx;
     uint8_t *vb;
 
-    if (d->idx_count < 3 || !tri_indices(d->prim, d->idx_count))
+    if (keep < 0)
+        keep = getenv("RECOMP_GL_REPLAY") != NULL;
+    if (d->idx_count < 3 || !(nidx = tri_indices(d->prim, d->idx_count)))
         return;
     for (i = 0; i < d->idx_count; i++) {
         if (d->idx[i] < lo) lo = d->idx[i];
@@ -3542,8 +3626,11 @@ static void queue_draw(const Nv2aHwDraw *d)
         blob_off[i] = blob;
         blob += align16(span[i] + 16);           /* the draw path reads a little past */
     }
-    total = align16(sizeof(PktDraw) + d->idx_count * 4) + blob;
-    if (total > CMD_RING_BYTES / 4) {
+    placed = s_q.map && blob && blob <= Q_PART_BYTES / 2 && count <= 0x10000u;
+    tris16 = placed;
+    idx_bytes = tris16 ? nidx * 2 : d->idx_count * 4;
+    total = align16(sizeof(PktDraw) + idx_bytes) + (placed && !keep ? 0 : blob);
+    if (total > s_cmd_bytes / 4) {
         s_skipped++;
         return;
     }
@@ -3556,15 +3643,30 @@ static void queue_draw(const Nv2aHwDraw *d)
     p->nidx = d->idx_count;
     p->blob_bytes = blob;
     p->count = count;
+    p->tris16 = (uint32_t)tris16;
+    p->placed = (uint32_t)placed;
     if (d->cur_attr)
         memcpy(p->cur, d->cur_attr, sizeof p->cur);
-    idx = (uint32_t *)(p + 1);
-    for (i = 0; i < d->idx_count; i++)
-        idx[i] = d->idx[i] - lo;
-    vb = (uint8_t *)p + align16(sizeof(PktDraw) + d->idx_count * 4);
-    for (i = 0; i < nstreams; i++) {
-        memcpy(vb + blob_off[i], mem + src[i], span[i]);
-        memset(vb + blob_off[i] + span[i], 0, 16);
+    if (tris16) {
+        emit_tris16(d->prim, d->idx, d->idx_count, lo, (uint16_t *)(p + 1));
+        p->d.prim = 5;
+        p->nidx = nidx;
+    } else {
+        uint32_t *idx = (uint32_t *)(p + 1);
+        for (i = 0; i < d->idx_count; i++)
+            idx[i] = d->idx[i] - lo;
+    }
+    for (a = 0; a < 2; a++) {
+        if (a == 0 && placed)                    /* one stream: base_vertex reaches it */
+            vb = q_alloc(blob, nstreams == 1 ? st[0].stride : 16, &p->vb_part, &p->vb_at);
+        else if (a == 1 && (!placed || keep))
+            vb = (uint8_t *)p + align16(sizeof(PktDraw) + idx_bytes);
+        else
+            continue;
+        for (i = 0; i < nstreams; i++) {
+            memcpy(vb + blob_off[i], mem + src[i], span[i]);
+            memset(vb + blob_off[i] + span[i], 0, 16);
+        }
     }
     /* Every attribute now lives in the blob; the rest are absent. */
     for (a = 0; a < 16; a++) {
@@ -3588,12 +3690,10 @@ static int  s_init_done, s_init_ok;
  * the numbers are comparable where two rides are not. */
 static uint8_t     *s_rec;
 static size_t       s_rec_n, s_rec_cap;
-static int          s_recording;
 static Nv2aVpState  s_rec_vp;
 static Nv2aCombiner s_rec_comb;
 
 static void packet_run(PktHdr *h);
-static void batch_flush(void);
 static int  s_batch = -1, s_one_by_one;
 
 static int replay_due(uint32_t flip)
@@ -3774,7 +3874,7 @@ static void replay(uint32_t color_va)
  * nothing but their textures: in a ride in Amped 2 630 of 940 draws follow
  * one with the same transform, combiners and state, and take turns with a
  * handful of textures. The driver's time goes by the draw call, so such a run
- * is collected -- vertices into the ring, indices by texture -- and drawn
+ * is collected -- the vertices are in s_q already, the indices by texture -- and drawn
  * with one call per set of textures when something else comes along.
  *
  * That puts draws in another order than the title's, which a pixel can only
@@ -3790,7 +3890,7 @@ static struct {
     int        any_order;
     Nv2aHwDraw d;                   /* the run's state, without textures and geometry */
     float      cur[16][4];
-    uint32_t   vb_at, stride;
+    uint32_t   vb_at, vb_part;
     struct {
         Nv2aHwTexture tex[4];
         uint16_t     *idx;
@@ -3826,15 +3926,16 @@ static int batch_add(const PktDraw *p)
 {
     Nv2aHwDraw d = p->d;
     Nv2aHwTexture tex[4];
-    uint32_t nidx = tri_indices(d.prim, p->nidx), stride = 0, a, at, base, part;
-    uint8_t *dst;
+    const uint16_t *idx = (const uint16_t *)(p + 1);
+    uint32_t nidx = p->nidx, stride = 0, a, base, k;
+    uint16_t *out;
     int i, any_order;
 
     if (s_batch < 0) {
         const char *e = getenv("RECOMP_GL_BATCH");
         s_batch = e ? atoi(e) : 2;
     }
-    if (!s_batch || s_plain || s_one_by_one || s_vis_open || !s_vring.map || !nidx
+    if (!s_batch || s_plain || s_one_by_one || s_vis_open || !p->placed
             || !d.comb || (d.use_vp && !d.vp) || p->count > 0x4000u || nidx > 0x20000u) {
         batch_flush();
         return 0;
@@ -3873,18 +3974,14 @@ static int batch_add(const PktDraw *p)
     if (d.cur_attr)
         d.cur_attr = (const float (*)[4])s_run.cur;
 
-    part = s_vring.size / RING_PARTS;
-    if (s_run.n) {
-        /* The run's vertices lie in one part of the ring -- its fence comes
-         * after the draws -- and in reach of 16-bit indices. */
-        at = (s_vring.pos + stride - 1) / stride * stride;
-        if (memcmp(&d, &s_run.d, sizeof d) != 0
+    /* The run's vertices lie in one part of s_q and in reach of 16-bit
+     * indices. */
+    if (s_run.n
+            && (memcmp(&d, &s_run.d, sizeof d) != 0
                 || (d.cur_attr && memcmp(p->cur, s_run.cur, sizeof s_run.cur) != 0)
-                || (at + p->blob_bytes) / part != s_run.vb_at / part
-                || s_vring.pos + p->blob_bytes + stride > s_vring.size
-                || (at - s_run.vb_at) / stride + p->count > 0x10000u)
-            batch_flush();
-    }
+                || p->vb_part != s_run.vb_part
+                || (p->vb_at - s_run.vb_at) / stride + p->count > 0x10000u))
+        batch_flush();
     for (i = s_run.n - 1; i >= 0; i--) {
         if (!memcmp(s_run.set[i].tex, tex, sizeof tex))
             break;
@@ -3894,19 +3991,13 @@ static int batch_add(const PktDraw *p)
     if (i < 0 && s_run.n && (!any_order || s_run.n == BATCH_SETS))
         batch_flush();
 
-    dst = ring_alloc(&s_vring, p->blob_bytes, stride, &at);
-    if (!dst) {
-        batch_flush();
-        return 0;
-    }
     if (!s_run.n) {
         s_run.d = d;
         if (d.cur_attr)
             memcpy(s_run.cur, p->cur, sizeof s_run.cur);
-        s_run.vb_at = at;
-        s_run.stride = stride;
+        s_run.vb_at = p->vb_at;
+        s_run.vb_part = p->vb_part;
     }
-    memcpy(dst, p->d.inline_base, p->blob_bytes);
     s_vb_bytes += p->blob_bytes;
     if (i < 0) {
         i = s_run.n++;
@@ -3923,8 +4014,10 @@ static int batch_add(const PktDraw *p)
         s_run.set[i].idx = m;
         s_run.set[i].cap = cap;
     }
-    base = (at - s_run.vb_at) / stride;
-    emit_tris16(p->d.prim, p->d.idx, p->nidx, 0u - base, s_run.set[i].idx + s_run.set[i].n);
+    base = (p->vb_at - s_run.vb_at) / stride;
+    out = s_run.set[i].idx + s_run.set[i].n;
+    for (k = 0; k < nidx; k++)
+        out[k] = (uint16_t)(idx[k] + base);
     s_run.set[i].n += nidx;
     s_draws++;
     return 1;
@@ -3956,15 +4049,41 @@ static void packet_run(PktHdr *h)
         PktDraw *p = (PktDraw *)h;
         p->d.idx = (const uint32_t *)(p + 1);
         p->d.idx_count = p->nidx;
-        p->d.inline_base = (const uint8_t *)p + align16(sizeof(PktDraw) + p->nidx * 4);
+        p->d.inline_base = (const uint8_t *)p
+                         + align16(sizeof(PktDraw) + p->nidx * (p->tris16 ? 2 : 4));
         if (p->d.cur_attr)
             p->d.cur_attr = (const float (*)[4])p->cur;
         p->d.vp = p->d.vp ? &s_rvp : NULL;
         p->d.comb = p->d.comb ? &s_rcomb : NULL;
+        if (p->placed && !s_plain)
+            q_reading(p->vb_part);
         if (batch_add(p))
             break;
         s_draw_count = p->count;
-        do_draw(&p->d);
+        if (p->placed && !s_plain) {
+            s_ready.idx = (const uint16_t *)(p + 1);
+            s_ready.nidx = p->nidx;
+            s_ready.vb_at = p->vb_at;
+            s_vb_bytes += p->blob_bytes;
+            do_draw(&p->d);
+            s_ready.idx = NULL;
+        } else if (p->tris16) {                  /* a replay, call by call */
+            static uint32_t *wide, cap;
+            uint32_t k;
+            if (cap < p->nidx) {
+                uint32_t *n = (uint32_t *)realloc(wide, (size_t)p->nidx * 8);
+                if (!n)
+                    break;
+                wide = n;
+                cap = p->nidx * 2;
+            }
+            for (k = 0; k < p->nidx; k++)
+                wide[k] = ((const uint16_t *)(p + 1))[k];
+            p->d.idx = wide;
+            do_draw(&p->d);
+        } else {
+            do_draw(&p->d);
+        }
         s_draw_count = 0;
         break;
     }
@@ -3978,6 +4097,7 @@ static void packet_run(PktHdr *h)
         do_flip(((const PktFlip *)h)->color_va);
         __atomic_add_fetch(&s_flips_done, 1, __ATOMIC_RELEASE);
         vis_poll();
+        q_poll();
         break;
     case PKT_ZPASS:
         do_zpass((int)((const PktVis *)h)->a);
@@ -4011,6 +4131,7 @@ static void *render_thread(void *unused)
                 vis_poll();
             }
             overlay_tick();          /* a movie playing over no flips */
+            q_poll();                /* the executor may be waiting for room */
             pthread_mutex_lock(&s_cmd_lock);
             __atomic_store_n(&s_consumer_idle, 1, __ATOMIC_RELEASE);
             if (tail == __atomic_load_n(&s_cmd_head, __ATOMIC_ACQUIRE)) {
@@ -4026,7 +4147,7 @@ static void *render_thread(void *unused)
             pthread_mutex_unlock(&s_cmd_lock);
             continue;
         }
-        h = (PktHdr *)(s_cmd + (uint32_t)(tail % CMD_RING_BYTES));
+        h = (PktHdr *)(s_cmd + (uint32_t)(tail % s_cmd_bytes));
         if (h->type != PKT_FLIP) {
             if (s_recording && h->type != PKT_WRAP && h->type != PKT_ZPASS
                     && h->type != PKT_REPORT)
@@ -4065,7 +4186,7 @@ int nv2a_gl_active(void)
     }
     e = getenv("RECOMP_GPU_THREAD");
     if (!(e && *e == '0')) {
-        s_cmd = (uint8_t *)malloc(CMD_RING_BYTES);
+        s_cmd = (uint8_t *)malloc(CMD_RING_MOST);
         if (s_cmd && pthread_create(&th, NULL, render_thread, NULL) == 0) {
             pthread_detach(th);
             pthread_mutex_lock(&s_cmd_lock);
@@ -4075,8 +4196,10 @@ int nv2a_gl_active(void)
             s_state = s_init_ok ? 1 : -1;
             if (s_init_ok) {
                 s_threaded = 1;
+                if (s_q.map && !getenv("RECOMP_GL_REPLAY"))
+                    s_cmd_bytes = 16u << 20;
                 fprintf(stderr, "  [GL] drawing on a render thread (%u MB command ring)\n",
-                        CMD_RING_BYTES >> 20);
+                        s_cmd_bytes >> 20);
             }
             return s_state == 1;
         }
