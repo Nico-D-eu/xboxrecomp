@@ -2023,6 +2023,10 @@ typedef struct {
 static struct { GlLayout l; GLuint vao; } s_vaos[VAO_SLOTS];
 static int      s_vab;              /* the driver has them */
 static uint32_t s_draw_count;       /* vertices the draw reads from index 0, if known */
+/* Geometry the batches have put together: vertices in the ring, triangles'
+ * indices from vb_at. idx NULL: none, the draw brings its own. */
+static struct { const uint16_t *idx; uint32_t nidx, vb_at; } s_ready;
+static uint64_t s_calls;            /* draw calls made, for the title's s_draws */
 
 /* Make the layout's object current. 0: no room for another. */
 static int layout_bind(const GlLayout *l)
@@ -2255,15 +2259,17 @@ static void draw_impl(const Nv2aHwDraw *d)
 
     if (!on_thread())
         return;
-    s_draws++;
+    s_draws += !s_ready.idx;
     if (s_plain)
         forget_state();
     if (d->idx_count < 3 || !d->comb || (d->use_vp && !d->vp))
         return;
-    nidx = tri_indices(d->prim, d->idx_count);
+    nidx = s_ready.idx ? s_ready.nidx : tri_indices(d->prim, d->idx_count);
     if (!nidx)
         return;
-    if (s_draw_count) {             /* queue_draw has been through them */
+    if (s_ready.idx) {
+        lo = hi = 0;
+    } else if (s_draw_count) {      /* queue_draw has been through them */
         lo = 0;
         hi = s_draw_count - 1;
     } else {
@@ -2342,7 +2348,10 @@ static void draw_impl(const Nv2aHwDraw *d)
             return;
         }
     /* Straight into a persistent ring; through a staging copy otherwise. */
-    {
+    if (s_ready.idx) {
+        vb_at = s_ready.vb_at;
+        st[0].at = 0;
+    } else {
         uint32_t align = vab && nstreams == 1 ? st[0].stride : 16;
         uint8_t *dst = ring_alloc(&s_vring, total ? total : 16, align, &vb_at);
         if (!dst) {
@@ -2404,6 +2413,14 @@ static void draw_impl(const Nv2aHwDraw *d)
     }
 
     MARK(2);
+    if (s_ready.idx) {
+        if (!ring_put(&s_iring, s_ready.idx, nidx * 2, 4, &ib_at)) {
+            s_skipped++;
+            return;
+        }
+        idx_type = GL_UNSIGNED_SHORT;
+        goto indexed;
+    }
     /* Straight into the ring as 16 bits, when both can be. */
     if (count <= 0x10000u) {
         uint16_t *dst = (uint16_t *)ring_alloc(&s_iring, nidx * 2, 4, &ib_at);
@@ -2607,6 +2624,7 @@ indexed:
     fixed_function(d);
 
     MARK(6);
+    s_calls++;
     if (vab) {                      /* the index ring is part of the layout's object */
         glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)nidx, idx_type,
                                  (const void *)(uintptr_t)ib_at, base_vertex);
@@ -3575,6 +3593,8 @@ static Nv2aVpState  s_rec_vp;
 static Nv2aCombiner s_rec_comb;
 
 static void packet_run(PktHdr *h);
+static void batch_flush(void);
+static int  s_batch = -1, s_one_by_one;
 
 static int replay_due(uint32_t flip)
 {
@@ -3661,7 +3681,7 @@ static void replay(uint32_t color_va)
     Nv2aCombiner comb = s_rcomb;
     GlSurface *e = surface_find(s_color, color_va);
     uint8_t *px[2] = { NULL, NULL };
-    uint64_t ns[2] = { 0, 0 }, done[2] = { 0, 0 }, part[2][8], draws = 0;
+    uint64_t ns[2] = { 0, 0 }, done[2] = { 0, 0 }, part[2][8], draws = 0, calls[2] = { 0, 0 };
     uint32_t w, h, i, diff = 0, most = 0, frame = s_frame;
     int k, j, profile = s_profile;
 
@@ -3676,7 +3696,7 @@ static void replay(uint32_t color_va)
     for (k = 0; k < 2; k++)
         px[k] = (uint8_t *)malloc((size_t)w * h * 4);
     for (k = 0; k < 2 * TIMES + 2; k++) {
-        uint64_t t0, d0 = s_draws, p0[8];
+        uint64_t t0, d0 = s_draws, c0 = s_calls, p0[8];
         size_t at;
 
         s_plain = k & 1;
@@ -3692,6 +3712,8 @@ static void replay(uint32_t color_va)
         t0 = now_ns();
         for (at = 0; at < s_rec_n; at += ((PktHdr *)(s_rec + at))->bytes)
             packet_run((PktHdr *)(s_rec + at));
+        batch_flush();
+        calls[s_plain] = s_calls - c0;
         if (k >= 2) {                   /* the first of each only warms up */
             ns[s_plain] += now_ns() - t0;
             draws = s_draws - d0;
@@ -3721,8 +3743,8 @@ static void replay(uint32_t color_va)
     fprintf(stderr, "  [GL] replay of flip %u: %llu draws, %ux%u; %u of %u bytes differ (by up to %u)\n",
             (unsigned)s_flips + 1, (unsigned long long)draws, w, h, diff, w * h * 4, most);
     for (k = 0; k < 2; k++) {
-        fprintf(stderr, "  [GL] replay, %s: %.2f ms to submit, %.2f ms until drawn; sections",
-                k ? "plain" : "as usual", (double)ns[k] / TIMES / 1e6, (double)done[k] / TIMES / 1e6);
+        fprintf(stderr, "  [GL] replay, %s: %llu calls, %.2f ms to submit, %.2f ms until drawn; sections",
+                k ? "plain" : "as usual", (unsigned long long)calls[k], (double)ns[k] / TIMES / 1e6, (double)done[k] / TIMES / 1e6);
         for (j = 0; j < 8; j++)
             fprintf(stderr, " %.2f", (double)part[k][j] / TIMES / 1e6);
         fprintf(stderr, "\n");
@@ -3735,7 +3757,9 @@ static void replay(uint32_t color_va)
     s_rvp.program_gen += 0xF0000000u;
     s_rcomb.gen += 0xF0000000u;
     s_rvp.constants_gen += 0xF0000000u;
+    s_one_by_one = 1;
     replay_hidden();
+    s_one_by_one = 0;
     s_frame = frame;
     s_rvp = *vp;
     s_rcomb = comb;
@@ -3744,8 +3768,172 @@ static void replay(uint32_t color_va)
 }
 
 /* One packet, on the render thread. */
+/* ── Batches ─────────────────────────────────────────────────────────
+ *
+ * A title draws a scene mesh by mesh, and its meshes mostly differ in
+ * nothing but their textures: in a ride in Amped 2 630 of 940 draws follow
+ * one with the same transform, combiners and state, and take turns with a
+ * handful of textures. The driver's time goes by the draw call, so such a run
+ * is collected -- vertices into the ring, indices by texture -- and drawn
+ * with one call per set of textures when something else comes along.
+ *
+ * That puts draws in another order than the title's, which a pixel can only
+ * tell when it is blended, or when two meshes of the run lie at exactly its
+ * depth. Runs that blend, or do not both test and write depth, keep the order:
+ * there only neighbours with the same textures are joined.
+ *
+ * RECOMP_GL_BATCH=0 draws one by one, =1 joins neighbours only. */
+
+#define BATCH_SETS 64
+static struct {
+    int        n;                   /* texture sets in use; 0: no run */
+    int        any_order;
+    Nv2aHwDraw d;                   /* the run's state, without textures and geometry */
+    float      cur[16][4];
+    uint32_t   vb_at, stride;
+    struct {
+        Nv2aHwTexture tex[4];
+        uint16_t     *idx;
+        uint32_t      n, cap;
+    } set[BATCH_SETS];
+} s_run;
+
+static void batch_flush(void)
+{
+    static const uint8_t nothing[16];
+    int i, n = s_run.n;
+
+    s_run.n = 0;
+    for (i = 0; i < n; i++) {
+        Nv2aHwDraw d = s_run.d;
+
+        memcpy(d.tex, s_run.set[i].tex, sizeof d.tex);
+        d.prim = 5;
+        d.idx_count = s_run.set[i].n;
+        d.inline_base = nothing;
+        d.cur_attr = d.cur_attr ? (const float (*)[4])s_run.cur : NULL;
+        s_ready.idx = s_run.set[i].idx;
+        s_ready.nidx = s_run.set[i].n;
+        s_ready.vb_at = s_run.vb_at;
+        do_draw(&d);
+        s_ready.idx = NULL;
+    }
+}
+
+/* Take a draw into the run, ending the one before if it does not fit in.
+ * 0: not one for a batch; the run is ended and the draw the caller's. */
+static int batch_add(const PktDraw *p)
+{
+    Nv2aHwDraw d = p->d;
+    Nv2aHwTexture tex[4];
+    uint32_t nidx = tri_indices(d.prim, p->nidx), stride = 0, a, at, base, part;
+    uint8_t *dst;
+    int i, any_order;
+
+    if (s_batch < 0) {
+        const char *e = getenv("RECOMP_GL_BATCH");
+        s_batch = e ? atoi(e) : 2;
+    }
+    if (!s_batch || s_plain || s_one_by_one || s_vis_open || !s_vring.map || !nidx
+            || !d.comb || (d.use_vp && !d.vp) || p->count > 0x4000u || nidx > 0x20000u) {
+        batch_flush();
+        return 0;
+    }
+    /* One interleaved stream, as the queue left it in the packet. */
+    for (a = 0; a < 16; a++) {
+        if (!d.attr[a].size) {
+            memset(&d.attr[a], 0, sizeof d.attr[a]);
+            continue;
+        }
+        if (!stride)
+            stride = d.attr[a].stride;
+        if (d.attr[a].stride != stride || d.attr[a].offset + 4 > stride) {
+            batch_flush();
+            return 0;
+        }
+    }
+    if (!stride) {
+        batch_flush();
+        return 0;
+    }
+    for (i = 0; i < 4; i++) {
+        if (d.tex[i].enabled)
+            tex[i] = d.tex[i];
+        else
+            memset(&tex[i], 0, sizeof tex[i]);
+    }
+    memset(d.tex, 0, sizeof d.tex);
+    d.prim = 0;
+    d.idx = NULL;
+    d.idx_count = 0;
+    d.inline_base = NULL;
+    d.inline_bytes = 0;
+    any_order = s_batch > 1 && d.zeta_va && d.depth_test && d.depth_mask && !d.blend_enable
+             && !d.stencil_test && (d.depth_func == 0x201 || d.depth_func == 0x203);
+    if (d.cur_attr)
+        d.cur_attr = (const float (*)[4])s_run.cur;
+
+    part = s_vring.size / RING_PARTS;
+    if (s_run.n) {
+        /* The run's vertices lie in one part of the ring -- its fence comes
+         * after the draws -- and in reach of 16-bit indices. */
+        at = (s_vring.pos + stride - 1) / stride * stride;
+        if (memcmp(&d, &s_run.d, sizeof d) != 0
+                || (d.cur_attr && memcmp(p->cur, s_run.cur, sizeof s_run.cur) != 0)
+                || (at + p->blob_bytes) / part != s_run.vb_at / part
+                || s_vring.pos + p->blob_bytes + stride > s_vring.size
+                || (at - s_run.vb_at) / stride + p->count > 0x10000u)
+            batch_flush();
+    }
+    for (i = s_run.n - 1; i >= 0; i--) {
+        if (!memcmp(s_run.set[i].tex, tex, sizeof tex))
+            break;
+        if (!any_order)
+            i = 0;                          /* only the last one will do */
+    }
+    if (i < 0 && s_run.n && (!any_order || s_run.n == BATCH_SETS))
+        batch_flush();
+
+    dst = ring_alloc(&s_vring, p->blob_bytes, stride, &at);
+    if (!dst) {
+        batch_flush();
+        return 0;
+    }
+    if (!s_run.n) {
+        s_run.d = d;
+        if (d.cur_attr)
+            memcpy(s_run.cur, p->cur, sizeof s_run.cur);
+        s_run.vb_at = at;
+        s_run.stride = stride;
+    }
+    memcpy(dst, p->d.inline_base, p->blob_bytes);
+    s_vb_bytes += p->blob_bytes;
+    if (i < 0) {
+        i = s_run.n++;
+        memcpy(s_run.set[i].tex, tex, sizeof tex);
+        s_run.set[i].n = 0;
+    }
+    if (s_run.set[i].n + nidx > s_run.set[i].cap) {
+        uint32_t cap = (s_run.set[i].n + nidx) * 2 + 1024;
+        uint16_t *m = (uint16_t *)realloc(s_run.set[i].idx, (size_t)cap * 2);
+        if (!m) {
+            s_skipped++;
+            return 1;
+        }
+        s_run.set[i].idx = m;
+        s_run.set[i].cap = cap;
+    }
+    base = (at - s_run.vb_at) / stride;
+    emit_tris16(p->d.prim, p->d.idx, p->nidx, 0u - base, s_run.set[i].idx + s_run.set[i].n);
+    s_run.set[i].n += nidx;
+    s_draws++;
+    return 1;
+}
+
 static void packet_run(PktHdr *h)
 {
+    if (h->type != PKT_DRAW)
+        batch_flush();
     switch (h->type) {
     case PKT_VP_PROG: {
         const PktVpProg *p = (const PktVpProg *)h;
@@ -3773,8 +3961,11 @@ static void packet_run(PktHdr *h)
             p->d.cur_attr = (const float (*)[4])p->cur;
         p->d.vp = p->d.vp ? &s_rvp : NULL;
         p->d.comb = p->d.comb ? &s_rcomb : NULL;
+        if (batch_add(p))
+            break;
         s_draw_count = p->count;
         do_draw(&p->d);
+        s_draw_count = 0;
         break;
     }
     case PKT_CLEAR: {
@@ -3841,6 +4032,7 @@ static void *render_thread(void *unused)
                     && h->type != PKT_REPORT)
                 replay_record(h);
         } else {
+            batch_flush();
             if (s_recording)
                 replay(((const PktFlip *)h)->color_va);
             s_recording = 0;
