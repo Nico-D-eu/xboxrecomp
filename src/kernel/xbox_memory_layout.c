@@ -2172,7 +2172,88 @@ uint32_t g_xbox_code_hi = 0;
 /* Global registers for recompiled code (via recomp_types.h) */
 /* Each guest thread's TIB. The first thread uses the one the loader built;
  * a spawned thread gets its own from xbox_AllocThreadTib(). */
+#if defined(__ANDROID__) && !defined(RECOMP_REGS_ONE_BLOCK)
+#  define RECOMP_REGS_ONE_BLOCK 1
+#endif
+#ifdef RECOMP_REGS_ONE_BLOCK
+/* The registers as one block, and each one's own name as an alias into it.
+ * See recomp_types.h for why; RecompRegs must match there. ELF only, and only
+ * Android uses it: an x86-64 compiler then writes some device registers with
+ * movd, which mmio_decode.h does not know. */
+typedef struct RecompRegs {
+    uint32_t  r_eax, r_ecx, r_edx, r_ebx, r_esp, r_ebp, r_esi, r_edi;
+    uint32_t  r_seh_ebp, r_eflags;
+    int       r_df, r_fp_top, r_fp_cmp;
+    uint32_t  r_fs_base, r_mxcsr;
+    uint16_t  r_fp_control_word, r_fp_cc;
+    double    r_fp_stack[8];
+    RecompXmm r_xmm0, r_xmm1, r_xmm2, r_xmm3, r_xmm4, r_xmm5, r_xmm6, r_xmm7;
+    RecompMmx r_mm0, r_mm1, r_mm2, r_mm3, r_mm4, r_mm5, r_mm6, r_mm7;
+} RecompRegs;
+RECOMP_TLS RecompRegs g_regs __attribute__((aligned(64))) = {
+    .r_eflags = 0x00000202u, .r_fs_base = XBOX_TIB_MAIN, .r_mxcsr = 0x1F80u,
+    .r_fp_control_word = 0x037Fu, .r_fp_cc = 0x4000,
+};
+#define REG_ALIAS(name, off, size) \
+    _Static_assert(offsetof(RecompRegs, r_##name) == (off) && \
+                   sizeof(((RecompRegs *)0)->r_##name) == (size), "g_" #name); \
+    __asm__(".globl g_" #name "\n.type g_" #name ",%tls_object\n" \
+            ".size g_" #name "," #size "\n.set g_" #name ",g_regs+" #off "\n");
+REG_ALIAS(eax, 0, 4)
+REG_ALIAS(ecx, 4, 4)
+REG_ALIAS(edx, 8, 4)
+REG_ALIAS(ebx, 12, 4)
+REG_ALIAS(esp, 16, 4)
+REG_ALIAS(ebp, 20, 4)
+REG_ALIAS(esi, 24, 4)
+REG_ALIAS(edi, 28, 4)
+REG_ALIAS(seh_ebp, 32, 4)
+REG_ALIAS(eflags, 36, 4)
+REG_ALIAS(df, 40, 4)
+REG_ALIAS(fp_top, 44, 4)
+REG_ALIAS(fp_cmp, 48, 4)
+REG_ALIAS(fs_base, 52, 4)
+REG_ALIAS(mxcsr, 56, 4)
+REG_ALIAS(fp_control_word, 60, 2)
+REG_ALIAS(fp_cc, 62, 2)
+REG_ALIAS(fp_stack, 64, 64)
+REG_ALIAS(xmm0, 128, 16)
+REG_ALIAS(xmm1, 144, 16)
+REG_ALIAS(xmm2, 160, 16)
+REG_ALIAS(xmm3, 176, 16)
+REG_ALIAS(xmm4, 192, 16)
+REG_ALIAS(xmm5, 208, 16)
+REG_ALIAS(xmm6, 224, 16)
+REG_ALIAS(xmm7, 240, 16)
+REG_ALIAS(mm0, 256, 8)
+REG_ALIAS(mm1, 264, 8)
+REG_ALIAS(mm2, 272, 8)
+REG_ALIAS(mm3, 280, 8)
+REG_ALIAS(mm4, 288, 8)
+REG_ALIAS(mm5, 296, 8)
+REG_ALIAS(mm6, 304, 8)
+REG_ALIAS(mm7, 312, 8)
+#undef REG_ALIAS
+#if defined(__ANDROID__) && defined(__aarch64__)
+/* Where generated code finds this thread's block: see recomp_regs() in
+ * recomp_types.h. */
+void recomp_regs_bind(void)
+{
+    char *tp;
+    __asm__("mrs %0, tpidr_el0" : "=r"(tp));
+    *(RecompRegs *volatile *)(tp + 16) = &g_regs;
+}
+#endif
+extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
+extern RECOMP_TLS uint32_t g_seh_ebp, g_mxcsr, g_eflags;
+extern RECOMP_TLS double g_fp_stack[8];
+extern RECOMP_TLS int g_fp_top, g_fp_cmp, g_df;
+extern RECOMP_TLS uint16_t g_fp_control_word, g_fp_cc;
+extern RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3, g_mm4, g_mm5, g_mm6, g_mm7;
+extern RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3, g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+#else
 RECOMP_TLS uint32_t g_fs_base = XBOX_TIB_MAIN;
+#endif
 
 /* The shape of the TLS block the loader built, so a new thread can be
  * given one just like it: where the initialised image data starts, how
@@ -2184,8 +2265,10 @@ static uint32_t g_tls_template_va, g_tls_total, g_tls_thread_size = 64;
  * the title has been writing to ever since. */
 static uint8_t *g_tls_pristine;
 
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS uint32_t g_eax = 0, g_ecx = 0, g_edx = 0, g_esp = 0;
 RECOMP_TLS uint32_t g_ebx = 0, g_esi = 0, g_edi = 0;
+#endif
 
 #ifdef RECOMP_ABI_CHECK
 /* Report a lifted function that returned without restoring ebx/esi/edi.
@@ -2247,9 +2330,11 @@ void recomp_abi_violation_log(uint32_t va, uint32_t ebx0, uint32_t esi0,
 #endif
 
 /* SEH frame pointer bridge (see recomp_types.h for explanation) */
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS uint32_t g_seh_ebp = 0;
 RECOMP_TLS double g_fp_stack[8];
 RECOMP_TLS int g_fp_top = 0;
+#endif
 
 /* Set once at startup. The generated code reads it at the ret of every
  * --force-return function, so it has to be cheap and it has to default to
@@ -2258,10 +2343,12 @@ RECOMP_TLS int g_fp_top = 0;
 int g_force_return = 0;
 /* x87 control and status. The reset default masks every exception and
  * rounds to nearest, which is what the CRT expects before _control87. */
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS uint16_t g_fp_control_word = 0x037Fu;
 RECOMP_TLS uint32_t g_mxcsr = 0x1F80u;
 RECOMP_TLS int g_fp_cmp = 0;
 RECOMP_TLS uint16_t g_fp_cc = 0x4000;
+#endif
 
 /* Defined below, with the other guest registers. */
 extern RECOMP_TLS uint32_t g_ebp;
@@ -2985,13 +3072,17 @@ void xbox_WatchdogStart(void)
 }
 
 /* SSE. 128 bits of architectural state, per-thread like the rest. */
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS RecompMmx g_mm0, g_mm1, g_mm2, g_mm3;
 RECOMP_TLS RecompMmx g_mm4, g_mm5, g_mm6, g_mm7;
 RECOMP_TLS RecompXmm g_xmm0, g_xmm1, g_xmm2, g_xmm3;
 RECOMP_TLS RecompXmm g_xmm4, g_xmm5, g_xmm6, g_xmm7;
+#endif
 /* Last frame established by `mov ebp, esp`. Read by frameless functions
  * that address their caller's frame through ebp. */
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS uint32_t g_ebp = 0;
+#endif
 
 /* EFLAGS.DF. Zero means the string instructions walk forwards, which is the
  * ABI's resting state and what almost every one of them does -- so this is
@@ -3000,10 +3091,14 @@ RECOMP_TLS uint32_t g_ebp = 0;
  * `std; repne scasb`, and memmove goes backwards when its regions overlap the
  * wrong way. Thread-local, because `std` and the `cld` that undoes it can land
  * in different lifted bodies of the same guest routine. */
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS int g_df = 0;
+#endif
 /* EFLAGS: the image pushfd and popfd use (see recomp_types.h). Bit 1 is
  * always set and IF is on, as in any guest thread the kernel schedules. */
+#ifndef RECOMP_REGS_ONE_BLOCK
 RECOMP_TLS uint32_t g_eflags = 0x00000202u;
+#endif
 
 /* ICALL trace ring buffer */
 volatile uint32_t g_icall_trace[16] = {0};
@@ -3014,6 +3109,9 @@ static void xbox_heap_reset_base(void);
 
 BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
 {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    recomp_regs_bind();
+#endif
     g_force_return = getenv("RECOMP_FORCE_RETURN") != NULL;
     DWORD old_protect;
     const uint8_t *xbe = (const uint8_t *)xbe_data;

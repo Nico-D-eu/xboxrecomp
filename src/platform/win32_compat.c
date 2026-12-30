@@ -1066,8 +1066,18 @@ void xbox_PosixBigSignalStack(void)
 #endif
 }
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+/* The kernel library's, where there is one (xbox_memory_layout.c): lets this
+ * thread run generated code. */
+extern void recomp_regs_bind(void) __attribute__((weak));
+#  define BIND_REGS() do { if (recomp_regs_bind) recomp_regs_bind(); } while (0)
+#else
+#  define BIND_REGS() ((void)0)
+#endif
+
 static void *thread_trampoline(void *arg)
 {
+    BIND_REGS();
     w32_object *o = (w32_object *)arg;
     t_self_obj = o;
     t_tid      = o->tid;
@@ -1315,6 +1325,7 @@ DWORD SleepEx(DWORD ms, BOOL alertable)
 
 static void *timer_thread(void *arg)
 {
+    BIND_REGS();
     w32_object *o = (w32_object *)arg;
     int once = (o->timer_period == 0);
 
@@ -1391,6 +1402,7 @@ struct w32_tp_args { PTP_SIMPLE_CALLBACK cb; PVOID ctx; };
 
 static void *w32_tp_trampoline(void *arg)
 {
+    BIND_REGS();
     struct w32_tp_args *a = (struct w32_tp_args *)arg;
     a->cb(NULL, a->ctx);
     free(a);

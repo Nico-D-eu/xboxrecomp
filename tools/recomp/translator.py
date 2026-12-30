@@ -4221,7 +4221,7 @@ class BatchTranslator:
             # include <stdio.h> -- the declarations clash. So nothing here
             # includes a CRT header.
             stub_lines += [
-                "void xbox_StubHit(uint32_t va, uint32_t ret, uint32_t esp);",
+                "void xbox_StubHit(uint32_t, uint32_t, uint32_t);",
                 "#define RECOMP_STUB_HIT(va) do { static int _seen; \\",
                 "    if (!_seen) { _seen = 1; \\",
                 "        xbox_StubHit((va), MEM32(g_esp), g_esp); } } while (0)",

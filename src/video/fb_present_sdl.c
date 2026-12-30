@@ -302,8 +302,16 @@ static void set_fullscreen(SDL_Window *win, int on)
 
 extern void xbox_PosixBigSignalStack(void);   /* win32_compat.c */
 
+#if defined(__ANDROID__) && defined(__aarch64__)
+extern void recomp_regs_bind(void) __attribute__((weak));   /* xbox_memory_layout.c */
+#endif
+
 static void *guest_thread(void *arg)
 {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (recomp_regs_bind)
+        recomp_regs_bind();
+#endif
     SDL_Event ev;
 
     (void)arg;
