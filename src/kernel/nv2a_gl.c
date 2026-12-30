@@ -2235,6 +2235,13 @@ static void draw_impl(const Nv2aHwDraw *d)
     uint32_t vb_at = 0, ib_at = 0, at = 0, idx_bytes = 4;
     GLenum idx_type = GL_UNSIGNED_INT;
     uint64_t mark = 0, tnow;
+    static struct {
+        Nv2aHwTexture t;
+        uint32_t color_va, frame, gen, unit;
+        GLuint tex, smp;
+        GLenum target;
+        float tsc[4];
+    } stage[4];
     GlLayout layout;
     GLint base_vertex = 0;
     int vab;
@@ -2522,6 +2529,14 @@ indexed:
 
         if (!t->enabled)
             continue;
+        /* The same texture as this stage's last draw, nothing having moved. */
+        if (!s_plain && stage[i].frame == s_frame + 1u && stage[i].gen == s_tex_gen
+                && stage[i].color_va == d->color_va && !memcmp(&stage[i].t, t, sizeof *t)) {
+            memcpy(psd.tsc[i], stage[i].tsc, sizeof psd.tsc[i]);
+            bind_unit(stage[i].unit, stage[i].target, stage[i].tex, stage[i].smp);
+            continue;
+        }
+        stage[i].frame = 0;
         if (t->color >= 0x2A && t->color <= 0x31) {
             /* A depth texture -- a shadow map: the depth surface drawn at
              * that address, on unit 12+i, compared in the shader (tsc.w 3);
@@ -2562,6 +2577,17 @@ indexed:
         psd.tsc[i][3] = 1.0f;
         smp = sampler_for(t, 16);
         bind_unit(cube ? 4 + i : i, cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D, tex, smp);
+        if (!(src_rt && src_rt->obj == tex)) {      /* a surface's turn may end mid-frame */
+            stage[i].t = *t;
+            stage[i].color_va = d->color_va;
+            stage[i].frame = s_frame + 1u;
+            stage[i].gen = s_tex_gen;
+            stage[i].tex = tex;
+            stage[i].smp = smp;
+            stage[i].unit = cube ? 4 + i : i;
+            stage[i].target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+            memcpy(stage[i].tsc, psd.tsc[i], sizeof psd.tsc[i]);
+        }
     }
     if (s_psd_epoch != s_uring.epoch || memcmp(&psd, &s_last_psd, sizeof psd) != 0) {
         if (!ring_put(&s_uring, &psd, sizeof psd, (uint32_t)s_ubo_align, &at)) {
@@ -3346,6 +3372,8 @@ static void            vis_poll(void);
 static int             s_vis_pending;
 static void            do_zpass(int on);
 static void            do_get_report(uint32_t va);
+typedef struct VisQuery VisQuery;
+static VisQuery       *s_vis_open, *s_vis_last;
 static Nv2aVpState     s_rvp;                     /* render-side copies */
 static Nv2aCombiner    s_rcomb;
 
@@ -3579,6 +3607,53 @@ static void replay_record(const PktHdr *h)
     s_rec_n += h->bytes;
 }
 
+/* How many of the frame's draws leave no pixel -- out of the picture, or
+ * behind what was drawn before them -- and how much of the work they are. */
+static void replay_hidden(void)
+{
+    enum { MOST = 4096 };
+    static GLuint q[MOST];
+    static uint32_t tris[MOST], bytes[MOST];
+    GLenum kind = s_es ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
+    uint32_t n = 0, i, hidden = 0;
+    uint64_t t = 0, ht = 0, b = 0, hb = 0;
+    size_t at;
+
+    if (s_vis_open || s_no_vis)
+        return;
+    glGenQueries(MOST, q);
+    for (at = 0; at < s_rec_n; at += ((PktHdr *)(s_rec + at))->bytes) {
+        PktHdr *h = (PktHdr *)(s_rec + at);
+        int ask = h->type == PKT_DRAW && n < MOST;
+        if (ask) {
+            const PktDraw *p = (const PktDraw *)h;
+            tris[n] = tri_indices(p->d.prim, p->nidx) / 3;
+            bytes[n] = p->blob_bytes;
+            glBeginQuery(kind, q[n]);
+        }
+        packet_run(h);
+        if (ask) {
+            glEndQuery(kind);
+            n++;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        GLuint seen = 1;
+        glGetQueryObjectuiv(q[i], GL_QUERY_RESULT, &seen);
+        t += tris[i];
+        b += bytes[i];
+        if (!seen) {
+            hidden++;
+            ht += tris[i];
+            hb += bytes[i];
+        }
+    }
+    glDeleteQueries(MOST, q);
+    fprintf(stderr, "  [GL] replay: %u of %u draws leave no pixel; %llu of %llu triangles,"
+                    " %llu of %llu KB of vertices\n", hidden, n, (unsigned long long)ht,
+            (unsigned long long)t, (unsigned long long)hb >> 10, (unsigned long long)b >> 10);
+}
+
 static void replay(uint32_t color_va)
 {
     enum { TIMES = 12 };
@@ -3655,6 +3730,12 @@ static void replay(uint32_t color_va)
     }
     s_plain = 0;
     s_profile = profile;
+    s_rvp = s_rec_vp;
+    s_rcomb = s_rec_comb;
+    s_rvp.program_gen += 0xF0000000u;
+    s_rcomb.gen += 0xF0000000u;
+    s_rvp.constants_gen += 0xF0000000u;
+    replay_hidden();
     s_frame = frame;
     s_rvp = *vp;
     s_rcomb = comb;
@@ -3901,14 +3982,13 @@ void nv2a_gl_flip(uint32_t color_va)
  * each floodlight's glow and lens flare only when its test saw pixels; with
  * the slot left pending they never showed. Each test is a GL_SAMPLES_PASSED
  * query, read back without a stall once the GPU has it. */
-typedef struct {
+struct VisQuery {
     GLuint   q;
     uint32_t va;
     int      state;        /* 0 free, 1 counting, 2 ended, 3 reported */
-} VisQuery;
+};
 #define VIS_SLOTS 256
 static VisQuery s_vis[VIS_SLOTS];
-static VisQuery *s_vis_open, *s_vis_last;
 
 /* The last count for each slot, by address: what a report says at once,
  * before its own query has come back (see nv2a_gl_get_report). */
