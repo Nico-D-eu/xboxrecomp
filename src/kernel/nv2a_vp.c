@@ -64,37 +64,47 @@ static float u2f(uint32_t u)
     return f;
 }
 
+/* A constant's component, by its bits. Titles send the same values again and
+ * again (Amped 2 its program for two draws in three), and a change counter
+ * that moves only on a change saves its followers the work. */
+static void set_constant(Nv2aVpState *vp, uint32_t reg, uint32_t comp, uint32_t param)
+{
+    float *at = &vp->constants[reg][comp];
+    if (memcmp(at, &param, sizeof param) != 0) {
+        *at = u2f(param);
+        vp->constants_gen++;
+    }
+}
+
 int nv2a_vp_method(Nv2aVpState *vp, uint32_t method, uint32_t param)
 {
     if (method >= NV097_SET_TRANSFORM_PROGRAM
             && method < NV097_SET_TRANSFORM_PROGRAM + 32 * 4) {
         uint32_t word = ((method - NV097_SET_TRANSFORM_PROGRAM) / 4) % 4;
-        if (vp->program_load < NV2A_VP_SLOTS)
+        if (vp->program_load < NV2A_VP_SLOTS && vp->program[vp->program_load][word] != param) {
             vp->program[vp->program_load][word] = param;
+            vp->program_gen++;
+        }
         if (word == 3)
             vp->program_load++;
         vp->program_writes++;
-        vp->program_gen++;
         return 1;
     }
     if (method >= NV097_SET_TRANSFORM_CONSTANT
             && method < NV097_SET_TRANSFORM_CONSTANT + 32 * 4) {
         uint32_t comp = ((method - NV097_SET_TRANSFORM_CONSTANT) / 4) % 4;
         if (vp->constant_load < NV2A_VP_CONSTANTS)
-            vp->constants[vp->constant_load][comp] = u2f(param);
+            set_constant(vp, vp->constant_load, comp, param);
         if (comp == 3)
             vp->constant_load++;
-        vp->constants_gen++;
         return 1;
     }
     if (method >= NV097_SET_VIEWPORT_OFFSET && method < NV097_SET_VIEWPORT_OFFSET + 16) {
-        vp->constants[XFCTX_VPOFF][(method - NV097_SET_VIEWPORT_OFFSET) / 4] = u2f(param);
-        vp->constants_gen++;
+        set_constant(vp, XFCTX_VPOFF, (method - NV097_SET_VIEWPORT_OFFSET) / 4, param);
         return 0;   /* also leave it visible as a method to the executor's report */
     }
     if (method >= NV097_SET_VIEWPORT_SCALE && method < NV097_SET_VIEWPORT_SCALE + 16) {
-        vp->constants[XFCTX_VPSCL][(method - NV097_SET_VIEWPORT_SCALE) / 4] = u2f(param);
-        vp->constants_gen++;
+        set_constant(vp, XFCTX_VPSCL, (method - NV097_SET_VIEWPORT_SCALE) / 4, param);
         return 0;
     }
     switch (method) {
@@ -107,8 +117,10 @@ int nv2a_vp_method(Nv2aVpState *vp, uint32_t method, uint32_t param)
         vp->program_load = param;
         return 1;
     case NV097_SET_TRANSFORM_PROGRAM_START:
-        vp->program_start = param;
-        vp->program_gen++;
+        if (vp->program_start != param) {
+            vp->program_start = param;
+            vp->program_gen++;
+        }
         return 1;
     case NV097_SET_TRANSFORM_CONSTANT_LOAD:
         vp->constant_load = param;
